@@ -1,0 +1,63 @@
+name: Build Chunk
+description: Unpacks source and out/Default, runs a time-boxed ninja chunk, and uploads updated out/Default.
+
+inputs:
+  series:
+    description: Patch series (none | public | all)
+    required: true
+  macos_build_key:
+    description: Encryption key (required when series is all)
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: running or finished
+    value: ${{ steps.run.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Record job start time and free runner disk space
+      id: start
+      shell: bash
+      run: |
+        set -euo pipefail
+        printf 'epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"
+        source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
+        cleanup_runner
+
+    - name: Download immutable source and toolchain artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: chromaphore-src
+        path: ${{ runner.temp }}/artifact-src
+
+    - name: Download previous out/Default state artifact
+      uses: actions/download-artifact@v8
+      with:
+        name: chromaphore-out
+        path: ${{ runner.temp }}/artifact-out-in
+
+    - name: Run time-boxed ninja chunk and pack out/Default
+      id: run
+      shell: bash
+      env:
+        SERIES: ${{ inputs.series }}
+        MACOS_BUILD_KEY: ${{ inputs.macos_build_key }}
+        JOB_START_EPOCH: ${{ steps.start.outputs.epoch }}
+        ARTIFACT_SRC_DIR: ${{ runner.temp }}/artifact-src
+        ARTIFACT_OUT_IN_DIR: ${{ runner.temp }}/artifact-out-in
+        ARTIFACT_OUT_OUT_DIR: ${{ runner.temp }}/artifact-out-out
+      run: |
+        bash "$GITHUB_WORKSPACE/.github/scripts/build_chunk.sh"
+
+    - name: Upload updated out/Default state artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: chromaphore-out
+        path: ${{ runner.temp }}/artifact-out-out
+        overwrite: true
+        retention-days: 2
+        compression-level: 0
+        if-no-files-found: error

@@ -1,0 +1,8 @@
+# Local build/staging artifacts and keys
+*.key
+*.pem
+.env
+build/
+__pycache__/
+*.pyc
+.DS_Store

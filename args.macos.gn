@@ -1,0 +1,58 @@
+# macOS Apple Silicon (arm64) GN args for Chromaphore (Chromium 158).
+# Mirrors args.gn (Windows) and args.linux.gn (Linux), following
+# C:\nodriver-bundle\docs\macos\port-design.md section 2 and
+# ungoogled-chromium-macos flags.macos.gn.
+#
+# Notes:
+# - Uses Chromium's own clang 24 and Rust (tools/clang/scripts/update.py and
+#   tools/rust/update_rust.py), so clang_version="23" and rust_crubit_root
+#   are omitted.
+# - prepare.sh overrides bundle_widevine_cdm=false when the runner has no
+#   Widevine CDM binary under third_party/widevine/cdm/mac/arm64/.
+# - prepare.sh appends is_nodriver_production=false only for series=all
+#   (the GN arg is declared by the nodriver-production patch).
+
+chrome_pgo_phase=2
+clang_use_chrome_plugins=false
+disable_fieldtrial_testing_config=true
+enable_hangout_services_extension=false
+enable_mdns=true
+enable_remoting=false
+enable_reporting=false
+enable_service_discovery=false
+enable_widevine=true
+bundle_widevine_cdm=true
+enable_cdm_host_verification=true
+exclude_unwind_tables=true
+google_api_key=""
+google_default_client_id=""
+google_default_client_secret=""
+safe_browsing_mode=0
+# On macOS, CDP attribution is on by default and fails to build when
+# safe_browsing_mode=0 (from ungoogled-chromium-macos flags.macos.gn).
+enterprise_cdp_attribution=false
+treat_warnings_as_errors=false
+use_official_google_api_keys=false
+use_unofficial_version_number=false
+enable_swiftshader=true
+ffmpeg_branding="Chrome"
+is_clang=true
+is_component_build=false
+is_debug=false
+is_official_build=true
+proprietary_codecs=true
+target_cpu="arm64"
+use_sysroot=false
+dcheck_always_on=false
+blink_symbol_level=0
+v8_symbol_level=0
+symbol_level=0
+enable_rust=true
+enable_mse_mpeg2ts_stream_parser=true
+use_thin_lto=true
+enable_updater=false
+fatal_linker_warnings=false
+blink_enable_generated_code_formatting=false
+use_system_xcode=true
+# Keep at most one ThinLTO link running at a time on 7 GB RAM runners.
+concurrent_links=1

@@ -1,0 +1,378 @@
+name: Build Chromaphore (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: Patch series to apply (none = base ungoogled-chromium, public = +public Chromaphore patches, all = +encrypted private patches)
+        required: true
+        default: none
+        type: choice
+        options:
+          - none
+          - public
+          - all
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare source, patches, toolchain, and gn gen
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Prepare source tree and run gn gen
+        shell: bash
+        env:
+          SERIES: ${{ inputs.series }}
+          MACOS_BUILD_KEY: ${{ secrets.MACOS_BUILD_KEY }}
+          ARTIFACT_SRC_DIR: ${{ runner.temp }}/artifact-src
+          ARTIFACT_OUT_DIR: ${{ runner.temp }}/artifact-out
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/prepare.sh"
+
+      - name: Upload immutable source and toolchain artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: chromaphore-src
+          path: ${{ runner.temp }}/artifact-src
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload initial out/Default state artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: chromaphore-out
+          path: ${{ runner.temp }}/artifact-out
+          overwrite: true
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
+
+  build_01:
+    name: Build chunk 01
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: prepare
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_02:
+    name: Build chunk 02
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_01
+    if: ${{ needs.build_01.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_03:
+    name: Build chunk 03
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_02
+    if: ${{ needs.build_02.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_04:
+    name: Build chunk 04
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_03
+    if: ${{ needs.build_03.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_05:
+    name: Build chunk 05
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_04
+    if: ${{ needs.build_04.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_06:
+    name: Build chunk 06
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_05
+    if: ${{ needs.build_05.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_07:
+    name: Build chunk 07
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_06
+    if: ${{ needs.build_06.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_08:
+    name: Build chunk 08
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_07
+    if: ${{ needs.build_07.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_09:
+    name: Build chunk 09
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_08
+    if: ${{ needs.build_08.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_10:
+    name: Build chunk 10
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_09
+    if: ${{ needs.build_09.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_11:
+    name: Build chunk 11
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_10
+    if: ${{ needs.build_10.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_12:
+    name: Build chunk 12
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_11
+    if: ${{ needs.build_11.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_13:
+    name: Build chunk 13
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_12
+    if: ${{ needs.build_12.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_14:
+    name: Build chunk 14
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_13
+    if: ${{ needs.build_13.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_15:
+    name: Build chunk 15
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_14
+    if: ${{ needs.build_14.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  build_16:
+    name: Build chunk 16
+    runs-on: macos-26
+    timeout-minutes: 360
+    needs: build_15
+    if: ${{ needs.build_15.outputs.status == 'running' }}
+    outputs:
+      status: ${{ steps.chunk.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: chunk
+        uses: ./.github/actions/build-chunk
+        with:
+          series: ${{ inputs.series }}
+          macos_build_key: ${{ secrets.MACOS_BUILD_KEY }}
+
+  package:
+    name: Ad-hoc sign and package .tar.xz
+    runs-on: macos-26
+    timeout-minutes: 120
+    needs:
+      - build_01
+      - build_02
+      - build_03
+      - build_04
+      - build_05
+      - build_06
+      - build_07
+      - build_08
+      - build_09
+      - build_10
+      - build_11
+      - build_12
+      - build_13
+      - build_14
+      - build_15
+      - build_16
+    if: >-
+      !failure() && !cancelled() && (
+        needs.build_01.outputs.status == 'finished' ||
+        needs.build_02.outputs.status == 'finished' ||
+        needs.build_03.outputs.status == 'finished' ||
+        needs.build_04.outputs.status == 'finished' ||
+        needs.build_05.outputs.status == 'finished' ||
+        needs.build_06.outputs.status == 'finished' ||
+        needs.build_07.outputs.status == 'finished' ||
+        needs.build_08.outputs.status == 'finished' ||
+        needs.build_09.outputs.status == 'finished' ||
+        needs.build_10.outputs.status == 'finished' ||
+        needs.build_11.outputs.status == 'finished' ||
+        needs.build_12.outputs.status == 'finished' ||
+        needs.build_13.outputs.status == 'finished' ||
+        needs.build_14.outputs.status == 'finished' ||
+        needs.build_15.outputs.status == 'finished' ||
+        needs.build_16.outputs.status == 'finished'
+      )
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download finished out/Default state artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: chromaphore-out
+          path: ${{ runner.temp }}/artifact-out-in
+
+      - name: Ad-hoc sign and pack Chromium.app + chromedriver
+        shell: bash
+        env:
+          SERIES: ${{ inputs.series }}
+          MACOS_BUILD_KEY: ${{ secrets.MACOS_BUILD_KEY }}
+          ARTIFACT_OUT_IN_DIR: ${{ runner.temp }}/artifact-out-in
+          PACKAGE_OUT_DIR: ${{ runner.temp }}/package-out
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/package.sh"
+
+      - name: Upload packaged .tar.xz artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: chromaphore-macos-arm64-${{ inputs.series }}
+          path: ${{ runner.temp }}/package-out
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
