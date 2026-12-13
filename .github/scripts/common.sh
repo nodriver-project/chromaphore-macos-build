@@ -126,6 +126,16 @@ run_quiet_if_all() {
   fi
 }
 
+# Where stderr of path-printing tools goes when SERIES=all: the encrypted private log if this job has one,
+# otherwise nowhere. Pipe failures still fail the step through pipefail; only the messages are hidden.
+private_err_sink() {
+  if [ -n "${PRIVATE_LOG_DIR:-}" ] && [ -d "$PRIVATE_LOG_DIR" ]; then
+    printf '%s\n' "$PRIVATE_LOG_DIR/archive-errors.log"
+  else
+    printf '/dev/null\n'
+  fi
+}
+
 # pack_dir <parent_dir> <entry_name> <output_dir> <base_filename> [tar_extra_args...]
 # Streams tar | zstd -3 (| openssl enc when SERIES=all) with no unencrypted intermediate file on disk.
 pack_dir() {
@@ -138,7 +148,8 @@ pack_dir() {
     openssl_bin="$(select_openssl)"
     local target="$out_dir/${base}.tar.zst.enc"
     log "Streaming encrypted archive -> $(basename "$target")"
-    tar -C "$parent" "$@" -cf - "$entry" \
+    # tar names paths in its errors (disk full, unreadable file): keep them out of the public log.
+    tar -C "$parent" "$@" -cf - "$entry" 2>>"$(private_err_sink)" \
       | zstd -T0 -3 \
       | "$openssl_bin" enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
           -pass "file:$KEY_FILE" -out "$target"
@@ -170,7 +181,7 @@ unpack_dir() {
     "$openssl_bin" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
       -pass "file:$KEY_FILE" -in "$src" \
       | zstd -d -T0 \
-      | tar -C "$dest_parent" -xf -
+      | tar -C "$dest_parent" -xf - 2>>"$(private_err_sink)"
     rm -f "$src" "$art_dir/SHA256SUMS.txt"
   else
     local src="$art_dir/${base}.tar.zst"
