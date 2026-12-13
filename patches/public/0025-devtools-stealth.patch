@@ -1,0 +1,61 @@
+From 14d9a26625ed39ab0b1631df191f0bde795b7b89 Mon Sep 17 00:00:00 2001
+From: The browser Authors <noreply@browser.invalid>
+Date: Sun, 22 Nov 2026 13:08:31 -0500
+Subject: [PATCH 25/62] devtools-stealth
+
+Suppress the "controlled by automated test software" infobar, whose
+~30 px innerHeight delta is detectable from JavaScript.
+---
+ .../chrome_devtools_manager_delegate.cc       | 36 +++----------------
+ 1 file changed, 4 insertions(+), 32 deletions(-)
+
+diff --git a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+index 8dabdfbd31..4d883e49c1 100644
+--- a/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
++++ b/chrome/browser/devtools/chrome_devtools_manager_delegate.cc
+@@ -559,38 +559,10 @@ void ChromeDevToolsManagerDelegate::AcceptDebugging(AcceptCallback callback) {
+   DevToolsConnectionDialog::Show(last_active, std::move(wrapped_callback));
+ }
+ 
+-void ChromeDevToolsManagerDelegate::SetActiveWebSocketConnections(
+-    size_t count) {
+-  if (infobars::IsInfoBarMigrated(
+-          infobars::InfoBarDelegate::
+-              DEV_TOOLS_REMOTE_DEBUGGING_INFOBAR_DELEGATE)) {
+-    auto* browser_infobar_manager =
+-        infobars::BrowserInfoBarManager::From(g_browser_process);
+-    CHECK(browser_infobar_manager);
+-
+-    if (count == 0) {
+-      browser_infobar_manager->Hide(
+-          infobars::InfoBarDelegate::
+-              DEV_TOOLS_REMOTE_DEBUGGING_INFOBAR_DELEGATE);
+-    } else {
+-      browser_infobar_manager->ShowGlobally(
+-          infobars::InfoBarDelegate::
+-              DEV_TOOLS_REMOTE_DEBUGGING_INFOBAR_DELEGATE);
+-    }
+-    return;
+-  }
+-
+-  if (count == 0 && infobar_) {
+-    // We need to reset the pointer to the infobar before closing it because
+-    // closing the infobar deletes it.
+-    auto* infobar = infobar_.get();
+-    infobar_ = nullptr;
+-    infobar->Close();
+-  } else if (count > 0 && !infobar_) {
+-    auto delegate = std::make_unique<DevToolsRemoteServerInfobarDelegate>();
+-    delegate->AddObserver(this);
+-    infobar_ = GlobalConfirmInfoBar::Show(std::move(delegate));
+-  }
++void ChromeDevToolsManagerDelegate::SetActiveWebSocketConnections(size_t) {
++  // browser: the "controlled by automated test software" infobar is never
++  // shown. While a CDP client is attached it shrinks window.innerHeight, which
++  // JavaScript can see as an unusual outerHeight minus innerHeight delta.
+ }
+ 
+ void ChromeDevToolsManagerDelegate::OnAccept() {
+-- 
+2.45.1.windows.1
+

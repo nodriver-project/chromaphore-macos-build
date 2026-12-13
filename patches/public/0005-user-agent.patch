@@ -1,0 +1,449 @@
+From cec91d6ac100b701c7ff753447af28038a0b240e Mon Sep 17 00:00:00 2001
+From: The browser Authors <noreply@browser.invalid>
+Date: Sun, 22 Nov 2026 13:06:34 -0500
+Subject: [PATCH 05/62] user-agent
+
+User-agent + UA client-hints spoof; HeadlessChrome->Chrome product name.
+
+On Linux the platform reported is Windows': the user agent's platform token, the client-hint platform and its version (19.0.0, Windows 11 24H2 and later) and navigator.platform (Win32), unless --use-chromium-defaults asks for stock Chromium.
+---
+ components/embedder_support/BUILD.gn          |   1 +
+ .../embedder_support/user_agent_utils.cc      | 144 ++++++++++++++++--
+ headless/lib/browser/headless_browser_impl.cc |   3 +-
+ .../common/user_agent/user_agent_metadata.cc  |  57 +++++++
+ third_party/blink/public/common/BUILD.gn      |   1 +
+ .../user_agent/presents_windows_platform.h    |  21 +++
+ .../common/user_agent/user_agent_metadata.h   |   5 +
+ .../core/execution_context/navigator_base.cc  |   7 +
+ 8 files changed, 228 insertions(+), 11 deletions(-)
+ create mode 100644 third_party/blink/public/common/user_agent/presents_windows_platform.h
+
+diff --git a/components/embedder_support/BUILD.gn b/components/embedder_support/BUILD.gn
+index 4fcfc8913e..e4e49dc451 100644
+--- a/components/embedder_support/BUILD.gn
++++ b/components/embedder_support/BUILD.gn
+@@ -58,6 +58,7 @@ static_library("user_agent") {
+   deps = [
+     ":embedder_support",
+     "//build:branding_buildflags",
++    "//components/browser:browser_switches",
+     "//components/version_info",
+     "//net",
+     "//third_party/blink/public/common:headers",
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index 833293873f..3adeda2c15 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -25,10 +25,12 @@
+ #include "base/system/sys_info.h"
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
++#include "components/browser/browser_runtime.h"
+ #include "components/embedder_support/switches.h"
+ #include "components/version_info/version_info.h"
+ #include "net/http/http_util.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+ #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -150,23 +152,97 @@ const std::string& GetWindowsPlatformVersion() {
+ }
+ #endif  // BUILDFLAG(IS_WIN)
+ 
++// browser: brand and version overrides, shared by the UA string, the brand
++// list and the full-version client hint.
++struct FingerprintBrandConfig {
++  bool active = false;
++  // True when a version switch is set, not only the brand.
++  bool version_spoofed = false;
++  std::string major_version;
++  std::string full_version;
++  std::string display_brand;
++};
++
++struct BrandDisplayName {
++  std::string_view key;
++  std::string_view name;
++};
++constexpr BrandDisplayName kBrandDisplayNames[] = {
++    {"Chrome", "Google Chrome"},
++    {"Edge", "Microsoft Edge"},
++    {"Opera", "Opera"},
++    {"Vivaldi", "Vivaldi"},
++};
++
++std::string MajorVersionOf(std::string_view version) {
++  return std::string(version.substr(0, version.find('.')));
++}
++
++const FingerprintBrandConfig& GetFingerprintBrandConfig() {
++  static const base::NoDestructor<FingerprintBrandConfig> config([] {
++    FingerprintBrandConfig result;
++    if (!browser::BrandSpoofActive()) {
++      return result;
++    }
++    const std::string& brand_key = browser::SpoofedBrand();
++    const std::string& short_version = browser::SpoofedBrandVersion();
++    const std::string& long_version = browser::SpoofedBrandVersionLong();
++    result.active = true;
++    result.version_spoofed = !short_version.empty() || !long_version.empty();
++
++    if (!short_version.empty()) {
++      result.major_version = short_version;
++    } else if (!long_version.empty()) {
++      result.major_version = MajorVersionOf(long_version);
++    } else {
++      result.major_version = version_info::GetMajorVersionNumber();
++    }
++    if (!long_version.empty()) {
++      result.full_version = long_version;
++    } else if (!short_version.empty()) {
++      result.full_version = result.major_version + ".0.0.0";
++    } else {
++      result.full_version = std::string(version_info::GetVersionNumber());
++    }
++    result.display_brand = brand_key.empty() ? "Google Chrome" : brand_key;
++    for (const BrandDisplayName& entry : kBrandDisplayNames) {
++      if (entry.key == brand_key) {
++        result.display_brand = std::string(entry.name);
++      }
++    }
++    return result;
++  }());
++  return *config;
++}
++
+ const blink::UserAgentBrandList GetUserAgentBrandList(
+     const std::string& major_version,
+     const std::string& full_version,
+     blink::UserAgentBrandVersionType output_version_type,
+     std::optional<blink::UserAgentBrandVersion> additional_brand_version) {
++  // browser: the spoofed brand and versions replace the real ones.
++  const FingerprintBrandConfig& config = GetFingerprintBrandConfig();
++  const std::string& effective_major =
++      config.active ? config.major_version : major_version;
++  const std::string& effective_full =
++      config.active ? config.full_version : full_version;
++
+   int major_version_number;
+-  bool parse_result = base::StringToInt(major_version, &major_version_number);
++  bool parse_result = base::StringToInt(effective_major, &major_version_number);
+   DCHECK(parse_result);
+   std::optional<std::string> brand;
++  if (config.active) {
++    brand = config.display_brand;
++  } else {
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+-  brand = version_info::GetProductName();
++    brand = version_info::GetProductName();
+ #endif
++  }
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+-          ? full_version
+-          : major_version;
++          ? effective_full
++          : effective_major;
+ 
+   return GenerateBrandVersionList(major_version_number, brand, brand_version,
+                                   output_version_type,
+@@ -256,6 +332,12 @@ blink::UserAgentBrandList ShuffleBrandList(
+ }
+ 
+ std::string GetUserAgentPlatform() {
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has Windows' prefix, none.
++  if (blink::PresentsWindowsPlatform()) {
++    return "";
++  }
++#endif
+ #if BUILDFLAG(IS_WIN)
+   return "";
+ #elif BUILDFLAG(IS_MAC)
+@@ -276,6 +358,13 @@ std::string GetUserAgentPlatform() {
+ }
+ 
+ std::string GetUnifiedPlatform() {
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has Windows' unified
++  // platform, as below.
++  if (blink::PresentsWindowsPlatform()) {
++    return "Windows NT 10.0; Win64; x64";
++  }
++#endif
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS)
+   // This constant is only used on Android (desktop) and Linux.
+   constexpr char kUnifiedPlatformChromeOSX64[] = "X11; CrOS x86_64 14541.0.0";
+@@ -428,6 +517,13 @@ std::string GetOSVersion(IncludeAndroidBuildNumber include_android_build_number,
+ std::string BuildOSCpuInfo(
+     IncludeAndroidBuildNumber include_android_build_number,
+     IncludeAndroidModel include_android_model) {
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has what Windows 10 and 11
++  // on x64 build here.
++  if (blink::PresentsWindowsPlatform()) {
++    return "Windows NT 10.0; Win64; x64";
++  }
++#endif
+   return BuildOSCpuInfoFromOSVersionAndCpuType(
+       GetOSVersion(include_android_build_number, include_android_model),
+       BuildCpuInfo());
+@@ -446,8 +542,12 @@ std::string BuildUserAgentFromProduct(const std::string& product) {
+ // depending on the Reduce User-Agent reduction phase features.
+ std::string GetUserAgentInternal() {
+   std::string product = GetProductAndVersion();
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless)) {
+-    product.insert(0, "Headless");
++  // browser: the UA string always carries the reduced Chrome/MAJOR.0.0.0
++  // token; the full version only appears in client hints. The "Headless"
++  // prefix is never added.
++  const FingerprintBrandConfig& config = GetFingerprintBrandConfig();
++  if (config.version_spoofed) {
++    product = "Chrome/" + config.major_version + ".0.0.0";
+   }
+ 
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS)
+@@ -456,9 +556,13 @@ std::string GetUserAgentInternal() {
+   }
+ #endif
+ 
+-  return ShouldSendUserAgentUnifiedPlatform()
+-             ? BuildUnifiedPlatformUserAgentFromProduct(product)
+-             : BuildUserAgentFromProduct(product);
++  std::string user_agent =
++      ShouldSendUserAgentUnifiedPlatform()
++          ? BuildUnifiedPlatformUserAgentFromProduct(product)
++          : BuildUserAgentFromProduct(product);
++  // browser: non-Chrome brands add their own product token.
++  user_agent += blink::GetUserAgentFingerprintBrandInfo();
++  return user_agent;
+ }
+ 
+ }  // namespace
+@@ -588,6 +692,15 @@ std::string GetPlatformVersion() {
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has the version Windows 11
++  // 24H2 and later report (their Universal API Contract version, as
++  // GetWindowsPlatformVersion() reads it).
++  if (blink::PresentsWindowsPlatform()) {
++    return "19.0.0";
++  }
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+   return GetWindowsPlatformVersion();
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA)
+@@ -614,6 +727,13 @@ std::string GetPlatformForUAMetadata() {
+   }
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has Windows' platform.
++  if (blink::PresentsWindowsPlatform()) {
++    return "Windows";
++  }
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+   // TODO(crbug.com/40704421): This can be removed/re-refactored once we use
+   // "macOS" by default
+@@ -661,7 +781,11 @@ blink::UserAgentMetadata GetUserAgentMetadata(bool only_low_entropy_ch) {
+   // High entropy client hints.
+   metadata.brand_full_version_list =
+       GetUserAgentBrandFullVersionListInternal(std::nullopt);
+-  metadata.full_version = std::string(version_info::GetVersionNumber());
++  // browser: the spoofed full version.
++  const FingerprintBrandConfig& config = GetFingerprintBrandConfig();
++  metadata.full_version = config.active
++                              ? config.full_version
++                              : std::string(version_info::GetVersionNumber());
+   metadata.architecture = GetCpuArchitecture();
+   metadata.model = BuildModelInfo();
+   metadata.form_factors = GetFormFactorsClientHint(metadata, metadata.mobile);
+diff --git a/headless/lib/browser/headless_browser_impl.cc b/headless/lib/browser/headless_browser_impl.cc
+index 999d93f956..e2a112be0a 100644
+--- a/headless/lib/browser/headless_browser_impl.cc
++++ b/headless/lib/browser/headless_browser_impl.cc
+@@ -64,7 +64,8 @@ namespace headless {
+ namespace {
+ 
+ // Product name for building the default user agent string.
+-const char kHeadlessProductName[] = "HeadlessChrome";
++// browser: never "HeadlessChrome".
++const char kHeadlessProductName[] = "Chrome";
+ 
+ #if defined(HEADLESS_USE_PREFS)
+ const base::FilePath::CharType kLocalStateFilename[] =
+diff --git a/third_party/blink/common/user_agent/user_agent_metadata.cc b/third_party/blink/common/user_agent/user_agent_metadata.cc
+index 905d30f092..08429090e1 100644
+--- a/third_party/blink/common/user_agent/user_agent_metadata.cc
++++ b/third_party/blink/common/user_agent/user_agent_metadata.cc
+@@ -6,11 +6,18 @@
+ 
+ #include <algorithm>
+ 
++#include "base/command_line.h"
+ #include "base/containers/span.h"
+ #include "base/containers/to_vector.h"
++#include "base/no_destructor.h"
+ #include "base/pickle.h"
++#include "base/strings/strcat.h"
++#include "build/build_config.h"
++#include "components/browser/browser_runtime.h"
++#include "components/browser/browser_switches.h"
+ #include "net/http/structured_headers.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+ 
+ namespace blink {
+ 
+@@ -25,6 +32,19 @@ constexpr std::string_view kValidFormFactors[] = {
+     blink::kXRFormFactor,      blink::kEInkFormFactor,
+     blink::kWatchFormFactor};
+ 
++// browser: UA-string product tokens for non-Chrome brands, with the version
++// used when no version switch is set.
++struct BrandSuffix {
++  std::string_view key;
++  std::string_view token;
++  std::string_view default_version;
++};
++constexpr BrandSuffix kBrandSuffixes[] = {
++    {"Edge", "Edg", "145.0.0.0"},
++    {"Opera", "OPR", "123.0.0.0"},
++    {"Vivaldi", "Vivaldi", "7.5.3735.66"},
++};
++
+ }  // namespace
+ 
+ UserAgentBrandVersion::UserAgentBrandVersion(const std::string& ua_brand,
+@@ -237,4 +257,41 @@ bool operator==(const UserAgentOverride& a, const UserAgentOverride& b) {
+          a.ua_metadata_override == b.ua_metadata_override;
+ }
+ 
++// browser
++std::string GetUserAgentFingerprintBrandInfo() {
++  static const base::NoDestructor<std::string> cached([]() -> std::string {
++    const std::string& brand_key = browser::SpoofedBrand();
++    if (brand_key.empty() || brand_key == "Chrome") {
++      return std::string();
++    }
++    std::string version = browser::SpoofedBrandVersionLong();
++    if (version.empty() && !browser::SpoofedBrandVersion().empty()) {
++      version = browser::SpoofedBrandVersion() + ".0.0.0";
++    }
++    std::string_view token = brand_key;
++    std::string_view default_version = "0.0.0.0";
++    for (const BrandSuffix& entry : kBrandSuffixes) {
++      if (entry.key == brand_key) {
++        token = entry.token;
++        default_version = entry.default_version;
++      }
++    }
++    return base::StrCat(
++        {" ", token, "/", version.empty() ? default_version : version});
++  }());
++  return *cached;
++}
++
++// browser
++bool PresentsWindowsPlatform() {
++#if BUILDFLAG(IS_LINUX)
++  static const bool presents =
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          ::switches::kUseChromiumDefaults);
++  return presents;
++#else
++  return false;
++#endif
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/public/common/BUILD.gn b/third_party/blink/public/common/BUILD.gn
+index cada4d794b..ad198c05dc 100644
+--- a/third_party/blink/public/common/BUILD.gn
++++ b/third_party/blink/public/common/BUILD.gn
+@@ -297,6 +297,7 @@ source_set("headers") {
+     "use_counter/use_counter_feature.h",
+     "use_counter/use_counter_feature_tracker.h",
+     "use_counter/webdx_feature_maps.h",
++    "user_agent/presents_windows_platform.h",  # browser
+     "user_agent/user_agent_brand_version_type.h",
+     "user_agent/user_agent_metadata.h",
+     "view_source/rendering_preferences.h",
+diff --git a/third_party/blink/public/common/user_agent/presents_windows_platform.h b/third_party/blink/public/common/user_agent/presents_windows_platform.h
+new file mode 100644
+index 0000000000..28348b12da
+--- /dev/null
++++ b/third_party/blink/public/common/user_agent/presents_windows_platform.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The browser Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_USER_AGENT_PRESENTS_WINDOWS_PLATFORM_H_
++#define THIRD_PARTY_BLINK_PUBLIC_COMMON_USER_AGENT_PRESENTS_WINDOWS_PLATFORM_H_
++
++#include "third_party/blink/public/common/common_export.h"
++
++namespace blink {
++
++// browser: whether the platform this build reports is Windows. On Linux it
++// is (the public Windows identity) unless --use-chromium-defaults asks for
++// stock Chromium; elsewhere the real platform is reported. The user agent,
++// its client hints, navigator.platform and the platform APIs a Linux build
++// exposes as Windows does follow it.
++BLINK_COMMON_EXPORT bool PresentsWindowsPlatform();
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_USER_AGENT_PRESENTS_WINDOWS_PLATFORM_H_
+diff --git a/third_party/blink/public/common/user_agent/user_agent_metadata.h b/third_party/blink/public/common/user_agent/user_agent_metadata.h
+index 089e424c05..fd959f77ef 100644
+--- a/third_party/blink/public/common/user_agent/user_agent_metadata.h
++++ b/third_party/blink/public/common/user_agent/user_agent_metadata.h
+@@ -99,6 +99,11 @@ bool BLINK_COMMON_EXPORT operator==(const UserAgentMetadata& a,
+ bool BLINK_COMMON_EXPORT operator==(const UserAgentOverride& a,
+                                     const UserAgentOverride& b);
+ 
++// browser: the product token appended to the UA string for a spoofed
++// non-Chrome brand (e.g. " Edg/131.0.0.0"); empty for Chrome or when no
++// brand is spoofed.
++std::string BLINK_COMMON_EXPORT GetUserAgentFingerprintBrandInfo();
++
+ }  // namespace blink
+ 
+ #endif  // THIRD_PARTY_BLINK_PUBLIC_COMMON_USER_AGENT_USER_AGENT_METADATA_H_
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c5ec..b6e2cd974e 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -7,6 +7,7 @@
+ #include "base/feature_list.h"
+ #include "build/build_config.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/user_agent/presents_windows_platform.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+@@ -32,6 +33,12 @@ constexpr char kLinuxX86_64[] = "Linux x86_64";
+ #endif
+ 
+ String GetReducedNavigatorPlatform() {
++#if BUILDFLAG(IS_LINUX)
++  // browser: a Linux build presenting Windows has Windows' platform.
++  if (PresentsWindowsPlatform()) {
++    return "Win32";
++  }
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+   if (base::android::device_info::is_desktop() ||
+       base::android::device_info::is_xr()) {
+-- 
+2.45.1.windows.1
+

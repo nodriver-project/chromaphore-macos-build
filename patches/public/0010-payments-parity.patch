@@ -1,0 +1,43 @@
+From 0bec392defb0a6271ed2c0f2c5d0d57a73780e52 Mon Sep 17 00:00:00 2001
+From: The browser Authors <noreply@browser.invalid>
+Date: Sun, 22 Nov 2026 13:06:40 -0500
+Subject: [PATCH 10/62] payments-parity
+
+canMakePayment/hasEnrolledInstrument basic-card short-circuit.
+---
+ .../renderer/modules/payments/payment_request.cc     | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/third_party/blink/renderer/modules/payments/payment_request.cc b/third_party/blink/renderer/modules/payments/payment_request.cc
+index 99efd4e6db..f633116366 100644
+--- a/third_party/blink/renderer/modules/payments/payment_request.cc
++++ b/third_party/blink/renderer/modules/payments/payment_request.cc
+@@ -1126,6 +1126,12 @@ ScriptPromise<IDLBoolean> PaymentRequest::canMakePayment(
+     return ToResolvedPromise<IDLBoolean>(script_state, false);
+   }
+ 
++  // browser: Chrome resolves false for basic-card-only requests, which have
++  // no app handler any more. Match that synchronously.
++  if (method_names_.size() == 1 && method_names_.Contains("basic-card")) {
++    return ToResolvedPromise<IDLBoolean>(script_state, false);
++  }
++
+   if (!payment_provider_.is_bound() || GetPendingAcceptPromiseResolver() ||
+       can_make_payment_resolver_ || !script_state->ContextIsValid()) {
+     exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
+@@ -1151,6 +1157,12 @@ ScriptPromise<IDLBoolean> PaymentRequest::hasEnrolledInstrument(
+     return ToResolvedPromise<IDLBoolean>(script_state, false);
+   }
+ 
++  // browser: mirrors the basic-card short-circuit in canMakePayment() so
++  // the two methods cannot be told apart.
++  if (method_names_.size() == 1 && method_names_.Contains("basic-card")) {
++    return ToResolvedPromise<IDLBoolean>(script_state, false);
++  }
++
+   if (!payment_provider_.is_bound() || GetPendingAcceptPromiseResolver() ||
+       has_enrolled_instrument_resolver_ || !script_state->ContextIsValid()) {
+     exception_state.ThrowDOMException(DOMExceptionCode::kInvalidStateError,
+-- 
+2.45.1.windows.1
+
