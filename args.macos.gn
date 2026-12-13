@@ -52,5 +52,5 @@ enable_updater=false
 fatal_linker_warnings=false
 blink_enable_generated_code_formatting=false
 use_system_xcode=true
-# Keep at most one ThinLTO link running at a time on 7 GB RAM runners.
-concurrent_links=1
+# No concurrent_links here: with use_thin_lto, Chromium asserts it is unset and sizes the link pool from RAM
+# itself (build/toolchain/get_concurrent_links.py); gn gen's log prints the value it picked.
