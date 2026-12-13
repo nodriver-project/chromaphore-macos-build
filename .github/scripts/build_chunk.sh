@@ -64,7 +64,7 @@ if [ "$SERIES" = "all" ]; then
   log "Starting ninja (SERIES=all; full output redirected to encrypted log artifact)"
   set +e
   gtimeout -k 5m -s SIGTERM "${REMAINING}s" \
-    ninja -C out/Default -j "$NINJA_JOBS" chrome chromedriver > "$NINJA_LOG" 2>&1 &
+    ninja -C out/Default -j "$NINJA_JOBS" -k 0 chrome chromedriver > "$NINJA_LOG" 2>&1 &
   NINJA_PID=$!
   last_report="$(date +%s)"
   while kill -0 "$NINJA_PID" 2>/dev/null; do
@@ -80,10 +80,13 @@ if [ "$SERIES" = "all" ]; then
   set -e
   log "Ninja final progress: $(parse_ninja_progress "$NINJA_LOG")"
 else
+  # -k 0: keep building everything that can still build after a failure, so one chunk shows every
+  # compile error and the work done is kept (the state is packed below even when ninja fails).
+  PUBLIC_NINJA_LOG="$RUNNER_TEMP/ninja.log"
   set +e
   gtimeout -k 5m -s SIGTERM "${REMAINING}s" \
-    ninja -C out/Default -j "$NINJA_JOBS" chrome chromedriver
-  NINJA_RC=$?
+    ninja -C out/Default -j "$NINJA_JOBS" -k 0 chrome chromedriver 2>&1 | tee "$PUBLIC_NINJA_LOG"
+  NINJA_RC=${PIPESTATUS[0]}
   set -e
 fi
 
@@ -94,10 +97,15 @@ elif [ "$NINJA_RC" -eq 124 ] || [ "$NINJA_RC" -eq 143 ]; then
   log "Ninja reached time budget (exit $NINJA_RC); saving state for next chunk"
   STATUS="running"
 else
+  # Don't stop here: pack the state first so a fixed rerun can resume from it. The action fails the job
+  # after the upload when status is "failed".
+  STATUS="failed"
   if [ "$SERIES" = "all" ]; then
-    die "Ninja failed with exit code $NINJA_RC (details in encrypted log artifact)"
+    log "Ninja failed with exit code $NINJA_RC (details in encrypted log artifact); saving state"
   else
-    die "Ninja failed with exit code $NINJA_RC"
+    log "Ninja failed with exit code $NINJA_RC; saving state. Failed steps:"
+    grep -c '^FAILED:' "$PUBLIC_NINJA_LOG" | sed 's/^/  count: /' || true
+    grep '^FAILED:' "$PUBLIC_NINJA_LOG" | cut -c1-160 | head -60 || true
   fi
 fi
 

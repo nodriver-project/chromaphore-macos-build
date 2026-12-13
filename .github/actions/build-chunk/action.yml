@@ -166,6 +166,13 @@ runs:
         compression-level: 0
         if-no-files-found: error
 
+    - name: Fail the job when ninja failed (state was saved above)
+      if: ${{ steps.run.outputs.status == 'failed' }}
+      shell: bash
+      run: |
+        echo "ninja failed in this chunk; its build state was uploaded so a fixed run can resume from it" >&2
+        exit 1
+
     - name: Remove temporary build key file
       if: ${{ always() }}
       shell: bash

@@ -213,6 +213,10 @@ PREPARE_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/prepare.log"
 log "Fetching Chromium's prebuilt clang and Rust toolchains for macOS arm64"
 cd "$SRC_DIR"
 run_quiet_if_all "clang toolchain update" "$PREPARE_LOG" python3 tools/clang/scripts/update.py
+# llvm-otool (the Mac linker driver reads each dylib's table of contents with it) ships in the separate
+# objdump package, which the DEPS hooks fetch on a Mac host; runs 49103657361 and 49108032025 failed
+# their first shared-library link without it.
+run_quiet_if_all "clang objdump package" "$PREPARE_LOG" python3 tools/clang/scripts/update.py --package=objdump
 run_quiet_if_all "Rust toolchain update" "$PREPARE_LOG" python3 tools/rust/update_rust.py
 
 log "Writing out/Default/args.gn"
@@ -249,6 +253,21 @@ if ! ninja -C out/Default -n chrome chromedriver > "$DRYRUN_LOG" 2>&1; then
   die "ninja dry run failed: an input is missing (see above, or the encrypted log for series=all)"
 fi
 log "ninja dry run passed"
+
+# The dry run does not notice a missing tool binary, only missing inputs. Every prebuilt tool the generated
+# toolchain rules call must exist, or the build fails hours in at the first rule that uses it.
+log "Checking that every toolchain binary the build rules call exists"
+missing_tools=0
+while IFS= read -r tool; do
+  if [ ! -e "$OUT_DIR/$tool" ]; then
+    printf 'missing toolchain binary: %s\n' "$tool"
+    missing_tools=$((missing_tools + 1))
+  fi
+done < <(find "$OUT_DIR" -maxdepth 2 -name toolchain.ninja -print0 \
+  | xargs -0 grep -hoE '\.\./\.\./(third_party/llvm-build/Release\+Asserts|third_party/rust-toolchain|tools/clang/dsymutil)/bin/[A-Za-z0-9_+.-]+' \
+  | sort -u)
+[ "$missing_tools" -eq 0 ] || die "$missing_tools toolchain binaries are missing (listed above)"
+log "toolchain binaries present"
 
 rm -rf "$INFRA_DIR"
 
