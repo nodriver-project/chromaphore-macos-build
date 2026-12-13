@@ -22,15 +22,13 @@ enable_reporting=false
 enable_service_discovery=false
 enable_widevine=true
 bundle_widevine_cdm=true
-enable_cdm_host_verification=true
+# third_party/widevine/scripts/signature_generator.py is absent on Mac tarball builds.
+enable_cdm_host_verification=false
 exclude_unwind_tables=true
 google_api_key=""
 google_default_client_id=""
 google_default_client_secret=""
 safe_browsing_mode=0
-# On macOS, CDP attribution is on by default and fails to build when
-# safe_browsing_mode=0 (from ungoogled-chromium-macos flags.macos.gn).
-enterprise_cdp_attribution=false
 treat_warnings_as_errors=false
 use_official_google_api_keys=false
 use_unofficial_version_number=false

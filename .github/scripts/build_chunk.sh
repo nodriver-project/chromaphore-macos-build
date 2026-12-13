@@ -8,13 +8,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$REPO_ROOT/.github/scripts/common.sh"
 
 SERIES="${SERIES:-none}"
+CHUNK_ID="${CHUNK_ID:-00}"
 JOB_START_EPOCH="${JOB_START_EPOCH:-$(date +%s)}"
 # 6h hard runner limit (21600s); stop ninja at 5h15m (18900s) from job start,
 # leaving 45m to pack and upload out/Default.
 MAX_JOB_ELAPSED_SEC="${MAX_JOB_ELAPSED_SEC:-18900}"
+PROGRESS_INTERVAL_SEC="${PROGRESS_INTERVAL_SEC:-180}"
 ARTIFACT_SRC_DIR="${ARTIFACT_SRC_DIR:-$RUNNER_TEMP/artifact-src}"
 ARTIFACT_OUT_IN_DIR="${ARTIFACT_OUT_IN_DIR:-$RUNNER_TEMP/artifact-out-in}"
 ARTIFACT_OUT_OUT_DIR="${ARTIFACT_OUT_OUT_DIR:-$RUNNER_TEMP/artifact-out-out}"
+
+init_private_logs "build-${CHUNK_ID}-log"
+trap finalize_private_logs EXIT
 
 require_key_if_all
 ensure_brew_tools
@@ -41,11 +46,46 @@ fi
 export NINJA_STATUS="[%f/%t %p] "
 cd "$SRC_DIR"
 
-set +e
-gtimeout -k 5m -s SIGTERM "${REMAINING}s" \
-  ninja -C out/Default -j "$NINJA_JOBS" chrome chromedriver
-NINJA_RC=$?
-set -e
+parse_ninja_progress() {
+  local logfile="$1"
+  [ -f "$logfile" ] || { printf 'waiting'; return 0; }
+  local last
+  last="$(tr '\r' '\n' < "$logfile" | grep -oE '^\[[0-9]+/[0-9]+ [0-9]+%\]' | tail -n 1 || true)"
+  if [ -n "$last" ]; then
+    printf '%s' "$last"
+  else
+    printf 'starting'
+  fi
+}
+
+if [ "$SERIES" = "all" ]; then
+  NINJA_LOG="$PRIVATE_LOG_DIR/ninja.log"
+  : > "$NINJA_LOG"
+  log "Starting ninja (SERIES=all; full output redirected to encrypted log artifact)"
+  set +e
+  gtimeout -k 5m -s SIGTERM "${REMAINING}s" \
+    ninja -C out/Default -j "$NINJA_JOBS" chrome chromedriver > "$NINJA_LOG" 2>&1 &
+  NINJA_PID=$!
+  last_report="$(date +%s)"
+  while kill -0 "$NINJA_PID" 2>/dev/null; do
+    sleep 5
+    now_s="$(date +%s)"
+    if [ $((now_s - last_report)) -ge "$PROGRESS_INTERVAL_SEC" ]; then
+      log "Ninja progress: $(parse_ninja_progress "$NINJA_LOG")"
+      last_report="$now_s"
+    fi
+  done
+  wait "$NINJA_PID"
+  NINJA_RC=$?
+  set -e
+  log "Ninja final progress: $(parse_ninja_progress "$NINJA_LOG")"
+else
+  set +e
+  gtimeout -k 5m -s SIGTERM "${REMAINING}s" \
+    ninja -C out/Default -j "$NINJA_JOBS" chrome chromedriver
+  NINJA_RC=$?
+  set -e
+fi
 
 if [ "$NINJA_RC" -eq 0 ]; then
   log "Ninja finished building chrome and chromedriver"
@@ -54,7 +94,11 @@ elif [ "$NINJA_RC" -eq 124 ] || [ "$NINJA_RC" -eq 143 ]; then
   log "Ninja reached time budget (exit $NINJA_RC); saving state for next chunk"
   STATUS="running"
 else
-  die "Ninja failed with exit code $NINJA_RC"
+  if [ "$SERIES" = "all" ]; then
+    die "Ninja failed with exit code $NINJA_RC (details in encrypted log artifact)"
+  else
+    die "Ninja failed with exit code $NINJA_RC"
+  fi
 fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
@@ -71,5 +115,5 @@ mv "$OUT_DIR" "$BUILD_ROOT/Default"
 rm -rf "$SRC_DIR"
 pack_dir "$BUILD_ROOT" "Default" "$ARTIFACT_OUT_OUT_DIR" "chromaphore-out"
 
-log "Build chunk complete (status=$STATUS)"
+log "Build chunk ${CHUNK_ID} complete (status=$STATUS)"
 df -h /

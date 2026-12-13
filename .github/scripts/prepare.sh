@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepare job: fetches Chromium 158.0.8127.36 release tarball, applies patches
-# quietly according to SERIES (none | public | all), sets up Chromium's clang/Rust
-# toolchain + host tools, runs gn gen, and packs chromaphore-src and chromaphore-out.
+# according to SERIES (none | public | all), sets up Chromium's clang/Rust
+# toolchain + host tools + dsymutil, runs gn gen, and packs chromaphore-src and chromaphore-out.
 
 set -euo pipefail
 
@@ -14,6 +14,10 @@ ARTIFACT_OUT_DIR="${ARTIFACT_OUT_DIR:-$RUNNER_TEMP/artifact-out}"
 INFRA_DIR="$RUNNER_TEMP/infra"
 UC_DIR="$INFRA_DIR/ungoogled-chromium"
 UC_MACOS_DIR="$INFRA_DIR/ungoogled-chromium-macos"
+PRIV_TMP=""
+
+init_private_logs "prepare-log"
+trap 'rm -rf "${PRIV_TMP:-}"; finalize_private_logs' EXIT
 
 require_key_if_all
 cleanup_runner
@@ -51,22 +55,21 @@ MACOS_PATCHES=(
   use-system-python.patch
 )
 
-REACTIVE_PATCHES=(
+# Committed public build fixes applied for every series (including none).
+BUILD_FIX_PATCHES=(
   fix-build-refs.patch
   fix-js-optimizer-pref-redef.patch
 )
 
 apply_public_patch() {
-  local target_dir="$1" patch_file="$2" kind="${3:-required}"
+  local target_dir="$1" patch_file="$2"
   [ -f "$patch_file" ] || die "Missing patch file: $patch_file"
-  if patch -p1 -f -s --dry-run --no-backup-if-mismatch -d "$target_dir" -i "$patch_file" </dev/null >/dev/null 2>&1; then
-    patch -p1 -f -s --no-backup-if-mismatch -d "$target_dir" -i "$patch_file" </dev/null >/dev/null 2>&1
-    log "Applied $(basename "$patch_file")"
-  elif [ "$kind" = "reactive" ]; then
-    log "Skipped reactive patch $(basename "$patch_file") (not needed)"
-  else
+  log "Dry-run $(basename "$patch_file")"
+  if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$target_dir" -i "$patch_file" </dev/null; then
     die "Patch failed dry-run: $(basename "$patch_file")"
   fi
+  patch -p1 -f -s --no-backup-if-mismatch -d "$target_dir" -i "$patch_file" </dev/null
+  log "Applied $(basename "$patch_file")"
 }
 
 log "Cloning pinned ungoogled-chromium ($UC_TAG) and ungoogled-chromium-macos ($UC_MACOS_TAG)"
@@ -86,11 +89,25 @@ log "Fetching mac-arm PGO profile"
 (cd "$SRC_DIR" && python3 tools/update_pgo_profiles.py --target mac-arm update \
   --gs-url-base=chromium-optimization-profiles/pgo_profiles)
 
-log "Fetching skipped macOS arm64 GCS deps (idempotent)"
+log "Fetching skipped macOS arm64 GCS deps (including pinned Node v24.12.0)"
 python3 "$REPO_ROOT/tools/fetch_gcs_deps.py" "$SRC_DIR" \
+  third_party/node/mac_arm64 \
   third_party/node/node_modules \
   third_party/chromium-bidi/node_modules \
   third_party/llvm-libclang
+[ -x "$SRC_DIR/third_party/node/mac_arm64/node-darwin-arm64/bin/node" ] \
+  || die "Expected GCS-fetched Node binary missing at third_party/node/mac_arm64/node-darwin-arm64/bin/node"
+
+log "Fetching macOS arm64 dsymutil (DEPS hook dsymutil_mac_arm64)"
+DSYM_SHA1_FILE="$SRC_DIR/tools/clang/dsymutil/bin/dsymutil.arm64.sha1"
+DSYM_BIN="$SRC_DIR/tools/clang/dsymutil/bin/dsymutil"
+[ -f "$DSYM_SHA1_FILE" ] || die "Missing $DSYM_SHA1_FILE"
+DSYM_SHA1="$(tr -d ' \t\r\n' < "$DSYM_SHA1_FILE")"
+curl -fSL --retry 5 --retry-delay 10 \
+  "https://storage.googleapis.com/chromium-browser-clang/${DSYM_SHA1}" \
+  -o "$DSYM_BIN"
+printf '%s  %s\n' "$DSYM_SHA1" "$DSYM_BIN" | shasum -a 1 -c -
+chmod +x "$DSYM_BIN"
 
 log "Downloading and unpacking macOS arm64 esbuild and TypeScript native (tsgo)"
 DL_CACHE="$RUNNER_TEMP/download_cache"
@@ -122,10 +139,9 @@ for p in "${MACOS_PATCHES[@]}"; do
   apply_public_patch "$SRC_DIR" "$UC_MACOS_DIR/patches/ungoogled-chromium/macos/$p"
 done
 
-for p in "${REACTIVE_PATCHES[@]}"; do
-  if [ -f "$REPO_ROOT/patches/public/build-fixes/$p" ]; then
-    apply_public_patch "$SRC_DIR" "$REPO_ROOT/patches/public/build-fixes/$p" reactive
-  fi
+log "Applying required build-fix patches"
+for p in "${BUILD_FIX_PATCHES[@]}"; do
+  apply_public_patch "$SRC_DIR" "$REPO_ROOT/patches/build-fixes/$p"
 done
 
 if [ "$SERIES" = "public" ] || [ "$SERIES" = "all" ]; then
@@ -156,7 +172,7 @@ if [ "$SERIES" = "all" ]; then
   [ "${#private_encs[@]}" -gt 0 ] || die "SERIES=all selected but no encrypted patches found in private/"
 
   PRIV_TMP="$(mktemp -d "$RUNNER_TEMP/priv.XXXXXX")"
-  trap 'rm -rf "$PRIV_TMP"' EXIT
+  chmod 700 "$PRIV_TMP"
 
   total="${#private_encs[@]}"
   idx=0
@@ -164,7 +180,7 @@ if [ "$SERIES" = "all" ]; then
     idx=$((idx + 1))
     plain="$PRIV_TMP/current.patch"
     "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
-      -pass env:MACOS_BUILD_KEY -in "$enc" -out "$plain"
+      -pass "file:$KEY_FILE" -in "$enc" -out "$plain"
     if ! patch -p1 -f -s --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >/dev/null 2>&1; then
       rm -f "$plain"
       die "Private patch ${idx}/${total} failed dry-run (patch content suppressed)"
@@ -177,12 +193,15 @@ if [ "$SERIES" = "all" ]; then
     log "Applied private patch ${idx}/${total}"
   done
   rm -rf "$PRIV_TMP"
-  trap - EXIT
+  PRIV_TMP=""
 fi
 
+PREPARE_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/prepare.log"
+
 log "Fetching Chromium's prebuilt clang and Rust toolchains for macOS arm64"
-(cd "$SRC_DIR" && python3 tools/clang/scripts/update.py)
-(cd "$SRC_DIR" && python3 tools/rust/update_rust.py)
+cd "$SRC_DIR"
+run_quiet_if_all "clang toolchain update" "$PREPARE_LOG" python3 tools/clang/scripts/update.py
+run_quiet_if_all "Rust toolchain update" "$PREPARE_LOG" python3 tools/rust/update_rust.py
 
 log "Writing out/Default/args.gn"
 mkdir -p "$OUT_DIR"
@@ -198,12 +217,14 @@ fi
 log "Bootstrapping gn and running gn gen"
 link_system_tools
 setup_toolchain_env
-(cd "$SRC_DIR" && python3 tools/gn/bootstrap/bootstrap.py -o out/Default/gn --skip-generate-buildfiles)
+cd "$SRC_DIR"
+run_quiet_if_all "gn bootstrap" "$PREPARE_LOG" \
+  python3 tools/gn/bootstrap/bootstrap.py -o out/Default/gn --skip-generate-buildfiles
 link_system_tools
-(cd "$SRC_DIR" && ./out/Default/gn gen out/Default --fail-on-unused-args)
+cd "$SRC_DIR"
+run_quiet_if_all "gn gen" "$PREPARE_LOG" \
+  ./out/Default/gn gen out/Default --fail-on-unused-args
 
-# Keep only the entitlements plists needed by package.sh inside src/ for convenience?
-# package.sh clones ungoogled-chromium-macos shallowly (~2 MB), so we don't bloat src/.
 rm -rf "$INFRA_DIR"
 
 log "Disk usage before packing artifacts"

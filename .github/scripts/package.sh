@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package job: unpacks finished out/Default, ad-hoc signs Chromium.app and
-# chromedriver, verifies signatures, and packs a .tar.xz artifact.
+# chromedriver, verifies signatures, and packs a .tar.xz (or .tar.xz.enc for all).
 
 set -euo pipefail
 
@@ -12,9 +12,14 @@ ARTIFACT_OUT_IN_DIR="${ARTIFACT_OUT_IN_DIR:-$RUNNER_TEMP/artifact-out-in}"
 PACKAGE_OUT_DIR="${PACKAGE_OUT_DIR:-$RUNNER_TEMP/package-out}"
 UC_MACOS_DIR="$RUNNER_TEMP/ungoogled-chromium-macos"
 
+init_private_logs "package-log"
+trap finalize_private_logs EXIT
+
 require_key_if_all
 cleanup_runner
 ensure_brew_tools
+
+PKG_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/package.log"
 
 log "Unpacking finished out/Default"
 mkdir -p "$SRC_DIR/out"
@@ -31,7 +36,11 @@ git clone --quiet --depth 1 --branch "$UC_MACOS_TAG" \
 ENTITLEMENTS="$UC_MACOS_DIR/entitlements"
 
 log "Ad-hoc signing Chromium.app and chromedriver"
-xattr -cr "$APP" "$CHROMEDRIVER" || true
+if [ "$SERIES" = "all" ]; then
+  xattr -cr "$APP" "$CHROMEDRIVER" >> "$PKG_LOG" 2>&1 || true
+else
+  xattr -cr "$APP" "$CHROMEDRIVER" || true
+fi
 
 FRAMEWORK="$APP/Contents/Frameworks/Chromium Framework.framework"
 HELPERS="$FRAMEWORK/Helpers"
@@ -39,7 +48,7 @@ LIBRARIES="$FRAMEWORK/Libraries"
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
 
 sign_adhoc() {
-  codesign --sign - --force "$@"
+  run_quiet_if_all "codesign" "$PKG_LOG" codesign --sign - --force "$@"
 }
 
 if [ -f "$HELPERS/chrome_crashpad_handler" ]; then
@@ -82,13 +91,26 @@ sign_adhoc --identifier "$BUNDLE_ID" \
 sign_adhoc --identifier chromedriver "$CHROMEDRIVER"
 
 log "Verifying ad-hoc signatures"
-codesign --verify --deep --strict --verbose=2 "$APP"
-codesign --verify --strict --verbose=2 "$CHROMEDRIVER"
+run_quiet_if_all "codesign verify app" "$PKG_LOG" \
+  codesign --verify --deep --strict --verbose=2 "$APP"
+run_quiet_if_all "codesign verify chromedriver" "$PKG_LOG" \
+  codesign --verify --strict --verbose=2 "$CHROMEDRIVER"
 
-log "Creating .tar.xz package"
 mkdir -p "$PACKAGE_OUT_DIR"
 ARCHIVE_NAME="chromaphore-${CHROMIUM_VERSION}-macos-arm64-${SERIES}.tar.xz"
-tar -C "$OUT_DIR" -cJf "$PACKAGE_OUT_DIR/$ARCHIVE_NAME" Chromium.app chromedriver
-(cd "$PACKAGE_OUT_DIR" && shasum -a 256 "$ARCHIVE_NAME" > SHA256SUMS.txt)
+if [ "$SERIES" = "all" ]; then
+  log "Creating encrypted .tar.xz.enc package"
+  OPENSSL_BIN="$(select_openssl)"
+  ENC_NAME="${ARCHIVE_NAME}.enc"
+  tar -C "$OUT_DIR" -cJf - Chromium.app chromedriver 2>>"$PKG_LOG" \
+    | "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
+        -pass "file:$KEY_FILE" -out "$PACKAGE_OUT_DIR/$ENC_NAME"
+  (cd "$PACKAGE_OUT_DIR" && shasum -a 256 "$ENC_NAME" > SHA256SUMS.txt)
+else
+  log "Creating .tar.xz package"
+  tar -C "$OUT_DIR" -cJf "$PACKAGE_OUT_DIR/$ARCHIVE_NAME" Chromium.app chromedriver
+  (cd "$PACKAGE_OUT_DIR" && shasum -a 256 "$ARCHIVE_NAME" > SHA256SUMS.txt)
+fi
+
 ls -lh "$PACKAGE_OUT_DIR"
 cat "$PACKAGE_OUT_DIR/SHA256SUMS.txt"

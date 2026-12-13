@@ -45,40 +45,89 @@ ensure_brew_tools() {
   command -v clang-format >/dev/null 2>&1 || need+=(clang-format)
   command -v ninja >/dev/null 2>&1 || need+=(ninja)
   command -v gperf >/dev/null 2>&1 || need+=(gperf)
-  command -v node >/dev/null 2>&1 || need+=(node)
   if [ "${#need[@]}" -gt 0 ]; then
     log "Installing Homebrew packages: ${need[*]}"
     HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet "${need[@]}"
   fi
 }
 
-# Selects an OpenSSL binary that supports -aes-256-cbc -pbkdf2 -iter 600000 -md sha256.
-# Tests with a fixed dummy key so MACOS_BUILD_KEY is never touched during probing.
+# Selects an OpenSSL binary that supports -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass file:.
+# Tests with a fixed dummy key file so the real build key is never touched during probing.
 select_openssl() {
-  local cand
+  local cand probe_key
+  probe_key="$(mktemp "${RUNNER_TEMP:-/tmp}/openssl-probe.XXXXXX")"
+  chmod 600 "$probe_key"
+  printf 'probe-dummy-key\n' > "$probe_key"
   for cand in "$(command -v openssl 2>/dev/null || true)" \
               "/opt/homebrew/opt/openssl@3/bin/openssl" \
               "/usr/local/opt/openssl@3/bin/openssl"; do
     [ -n "$cand" ] && [ -x "$cand" ] || continue
-    if printf 'probe' | DUMMY_PROBE_KEY=probe "$cand" enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha256 -salt -pass env:DUMMY_PROBE_KEY 2>/dev/null \
-       | DUMMY_PROBE_KEY=probe "$cand" enc -d -aes-256-cbc -pbkdf2 -iter 1000 -md sha256 -pass env:DUMMY_PROBE_KEY >/dev/null 2>&1; then
+    if printf 'probe' | "$cand" enc -aes-256-cbc -pbkdf2 -iter 1000 -md sha256 -salt -pass "file:$probe_key" 2>/dev/null \
+       | "$cand" enc -d -aes-256-cbc -pbkdf2 -iter 1000 -md sha256 -pass "file:$probe_key" >/dev/null 2>&1; then
+      rm -f "$probe_key"
       printf '%s\n' "$cand"
       return 0
     fi
   done
+  rm -f "$probe_key"
   log "System openssl lacks -pbkdf2/-iter support; installing Homebrew openssl@3"
   HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet openssl@3
   printf '%s/bin/openssl\n' "$(brew --prefix openssl@3)"
 }
 
 require_key_if_all() {
+  unset MACOS_BUILD_KEY || true
   if [ "${SERIES:-none}" = "all" ]; then
-    [ -n "${MACOS_BUILD_KEY:-}" ] || die "SERIES=all requires the MACOS_BUILD_KEY secret"
+    [ -n "${KEY_FILE:-}" ] || die "SERIES=all requires KEY_FILE"
+    [ -f "$KEY_FILE" ] || die "SERIES=all key file not found"
+    local key_len
+    key_len="$(tr -d '\r\n' < "$KEY_FILE" | wc -c | tr -d ' ')"
+    [ "$key_len" -ge 32 ] || die "Build key must be at least 32 bytes"
+  fi
+}
+
+init_private_logs() {
+  LOG_NAME="$1"
+  ARTIFACT_LOG_DIR="${ARTIFACT_LOG_DIR:-${RUNNER_TEMP:-/tmp}/artifact-log}"
+  PRIVATE_LOG_ROOT="${RUNNER_TEMP:-/tmp}/private-logs"
+  PRIVATE_LOG_DIR="$PRIVATE_LOG_ROOT/logs"
+  if [ "${SERIES:-none}" = "all" ]; then
+    rm -rf "$PRIVATE_LOG_ROOT"
+    mkdir -p "$PRIVATE_LOG_DIR"
+    chmod 700 "$PRIVATE_LOG_ROOT" "$PRIVATE_LOG_DIR"
+  fi
+}
+
+finalize_private_logs() {
+  local rc=$?
+  if [ "${SERIES:-none}" = "all" ] && [ -n "${PRIVATE_LOG_DIR:-}" ] && [ -d "$PRIVATE_LOG_DIR" ]; then
+    if [ -n "$(ls -A "$PRIVATE_LOG_DIR" 2>/dev/null)" ]; then
+      log "Encrypting private log artifact (${LOG_NAME:-private-log})"
+      pack_dir "$PRIVATE_LOG_ROOT" "logs" "$ARTIFACT_LOG_DIR" "${LOG_NAME:-private-log}" || true
+    fi
+    rm -rf "$PRIVATE_LOG_ROOT"
+  fi
+  return "$rc"
+}
+
+# run_quiet_if_all <label> <log_file> <cmd...>
+# When SERIES=all, captures stdout and stderr to <log_file> instead of the public job log.
+run_quiet_if_all() {
+  local label="$1" log_file="$2"
+  shift 2
+  if [ "${SERIES:-none}" = "all" ]; then
+    local rc=0
+    "$@" >> "$log_file" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      die "$label failed (exit $rc; details in encrypted log artifact)"
+    fi
+  else
+    "$@"
   fi
 }
 
 # pack_dir <parent_dir> <entry_name> <output_dir> <base_filename> [tar_extra_args...]
-# Streams tar | zstd (| openssl enc when SERIES=all) with no unencrypted intermediate file on disk.
+# Streams tar | zstd -3 (| openssl enc when SERIES=all) with no unencrypted intermediate file on disk.
 pack_dir() {
   local parent="$1" entry="$2" out_dir="$3" base="$4"
   shift 4
@@ -90,16 +139,16 @@ pack_dir() {
     local target="$out_dir/${base}.tar.zst.enc"
     log "Streaming encrypted archive -> $(basename "$target")"
     tar -C "$parent" "$@" -cf - "$entry" \
-      | zstd -T0 -9 \
+      | zstd -T0 -3 \
       | "$openssl_bin" enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
-          -pass env:MACOS_BUILD_KEY -out "$target"
+          -pass "file:$KEY_FILE" -out "$target"
     (cd "$out_dir" && shasum -a 256 "$(basename "$target")" > SHA256SUMS.txt)
     ls -lh "$target"
   else
     local target="$out_dir/${base}.tar.zst"
     log "Streaming archive -> $(basename "$target")"
     tar -C "$parent" "$@" -cf - "$entry" \
-      | zstd -T0 -9 -o "$target"
+      | zstd -T0 -3 -o "$target"
     (cd "$out_dir" && shasum -a 256 "$(basename "$target")" > SHA256SUMS.txt)
     ls -lh "$target"
   fi
@@ -119,7 +168,7 @@ unpack_dir() {
     [ -f "$src" ] || die "Expected encrypted artifact not found: $src"
     log "Streaming decrypt + extract <- $(basename "$src")"
     "$openssl_bin" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
-      -pass env:MACOS_BUILD_KEY -in "$src" \
+      -pass "file:$KEY_FILE" -in "$src" \
       | zstd -d -T0 \
       | tar -C "$dest_parent" -xf -
     rm -f "$src" "$art_dir/SHA256SUMS.txt"
@@ -132,25 +181,27 @@ unpack_dir() {
   fi
 }
 
-# Links Homebrew host tools where Chromium expects its CIPD binaries. Idempotent.
+# Links Homebrew host tools (and bootstrapped gn) where Chromium expects its binaries. Idempotent.
+# Node is fetched directly from Chromium's GCS bucket via tools/fetch_gcs_deps.py (v24.12.0).
 link_system_tools() {
   cd "$SRC_DIR"
   mkdir -p \
-    third_party/node/mac_arm64/node-darwin-arm64/bin \
     third_party/gperf/cipd/bin \
     third_party/dawn/tools/golang/mac-arm64/bin \
-    buildtools/mac-arm64-format \
-    buildtools/mac_arm64
-  ln -sf "$(command -v node)" third_party/node/mac_arm64/node-darwin-arm64/bin/node
+    buildtools/mac_arm64-format \
+    buildtools/mac
   ln -sf "$(command -v gperf)" third_party/gperf/cipd/bin/gperf
   ln -sf "$(command -v go)" third_party/dawn/tools/golang/mac-arm64/bin/go
-  ln -sf "$(command -v clang-format)" buildtools/mac-arm64-format/clang-format
+  ln -sf "$(command -v clang-format)" buildtools/mac_arm64-format/clang-format
   if [ -x "$OUT_DIR/gn" ]; then
-    ln -sf "$OUT_DIR/gn" buildtools/mac_arm64/gn
+    ln -sf "$OUT_DIR/gn" buildtools/mac/gn
   fi
 }
 
 setup_toolchain_env() {
+  SDKROOT="$(xcrun --show-sdk-path)"
+  [ -d "$SDKROOT" ] || die "Failed to resolve SDKROOT via xcrun --show-sdk-path"
+  export SDKROOT
   local bin="$SRC_DIR/third_party/llvm-build/Release+Asserts/bin"
   if [ -x "$bin/clang" ]; then
     export CC="$bin/clang"

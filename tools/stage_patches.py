@@ -2,19 +2,26 @@
 """Stages public patches and encrypts private patches for chromaphore-macos-build.
 
 Reads the v158 patch export directory (which contains PUBLIC-EXCLUDE.txt,
-top-level *.patch files, and v8/, skia/, build-fixes/, ungoogled/
-subdirectories):
-  - Copies public patches into <repo-root>/patches/public/.
+top-level *.patch files, and v8/, skia/, ungoogled/ subdirectories):
+  - Copies public patches into <repo-root>/patches/public/ (note: the two
+    required build fixes live permanently in <repo-root>/patches/build-fixes/).
   - Encrypts each private patch listed in PUBLIC-EXCLUDE.txt into
     <repo-root>/private/NNNN.patch.enc (numbered in apply order, omitting
     private patch names from the public repo) using OpenSSL AES-256-CBC with
     PBKDF2 (600,000 iterations, SHA-256), matching the GitHub Actions workflow.
 
-The encryption key is read from --key-file and passed to OpenSSL only through
-the child process environment variable MACOS_BUILD_KEY (never on the command
-line or stdin, and never printed).
+Can also generate a fresh 32-random-byte ASCII key file (no BOM) via
+`--generate-key --key-file <path>`.
+
+The encryption key is read from --key-file (UTF-8 with optional BOM stripped,
+strictly ASCII, >= 32 bytes) and passed to OpenSSL only through a temporary
+key file (`-pass file:...`, never on the command line, stdin, or environment,
+and never printed).
 
 Usage (Windows):
+  py -3 -I C:\\Users\\leofo\\IdeaProjects\\chromaphore-macos-build\\tools\\stage_patches.py ^
+      --generate-key --key-file C:\\path\\to\\macos-build.key
+
   py -3 -I C:\\Users\\leofo\\IdeaProjects\\chromaphore-macos-build\\tools\\stage_patches.py ^
       --source C:\\Users\\leofo\\IdeaProjects\\NoDriver4j\\chromium-patches\\v158 ^
       --key-file C:\\path\\to\\macos-build.key
@@ -24,14 +31,19 @@ import argparse
 import hashlib
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 OPENSSL_MAGIC = b"Salted__"
 OPENSSL_CIPHER_ARGS = ("-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-md", "sha256")
+MIN_KEY_BYTES = 32
 PRIVATE_LINE_RE = re.compile(r"^\s+(\S+\.patch)\s*$")
+PATCH_ENTRY_RE = re.compile(r"\S+\.patch\b")
 
 
 def find_openssl(explicit: str | None) -> str:
@@ -55,38 +67,96 @@ def find_openssl(explicit: str | None) -> str:
     )
 
 
+def generate_key_file(key_file: Path, force: bool = False) -> None:
+    if key_file.exists() and not force:
+        raise RuntimeError(
+            f"key file already exists (pass --force to overwrite): {key_file}"
+        )
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    # 32 random bytes encoded as 64 lowercase ASCII hex characters, no BOM, LF.
+    token = secrets.token_hex(MIN_KEY_BYTES)
+    key_file.write_text(token + "\n", encoding="ascii", newline="\n")
+    try:
+        os.chmod(key_file, 0o600)
+    except OSError:
+        pass
+
+
 def read_key(key_file: Path) -> str:
     if not key_file.is_file():
         raise RuntimeError(f"key file not found: {key_file}")
-    key = key_file.read_text(encoding="utf-8").rstrip("\r\n")
+    try:
+        raw = key_file.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"key file is not valid UTF-8/ASCII: {key_file}") from exc
+    key = raw.rstrip("\r\n")
     if not key:
         raise RuntimeError(f"key file is empty: {key_file}")
+    if not key.isascii():
+        raise RuntimeError(f"key file must contain ASCII characters only: {key_file}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise RuntimeError(
+            f"key file must be a single line of printable ASCII characters: {key_file}"
+        )
+    if len(key.encode("ascii")) < MIN_KEY_BYTES:
+        raise RuntimeError(
+            f"key must be at least {MIN_KEY_BYTES} bytes (got {len(key.encode('ascii'))}): {key_file}"
+        )
     return key
+
+
+@contextmanager
+def temp_openssl_key_file(key: str):
+    """Writes normalized ASCII+LF key to a 0600 temp file for `openssl -pass file:`."""
+    fd, path = tempfile.mkstemp(prefix="cmacos-key-")
+    try:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "wb") as fh:
+            fh.write((key + "\n").encode("ascii"))
+        yield Path(path)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def parse_private_exclude(exclude_file: Path) -> list[str]:
     if not exclude_file.is_file():
         raise RuntimeError(f"PUBLIC-EXCLUDE.txt not found: {exclude_file}")
+    text = exclude_file.read_text(encoding="utf-8")
+    lines = text.splitlines()
     private: list[str] = []
-    for line in exclude_file.read_text(encoding="utf-8").splitlines():
+    for line in lines:
         match = PRIVATE_LINE_RE.match(line)
         if match:
             private.append(match.group(1))
+    total_patch_entries = len(PATCH_ENTRY_RE.findall(text))
+    lines_with_patch = sum(1 for line in lines if ".patch" in line)
     if not private:
         raise RuntimeError(f"no private patch names found in {exclude_file}")
+    if len(private) != total_patch_entries or len(private) != lines_with_patch:
+        raise RuntimeError(
+            f"strict parser mismatch in {exclude_file}: parsed {len(private)} private "
+            f"entries, found {total_patch_entries} .patch tokens across "
+            f"{lines_with_patch} lines"
+        )
+    if len(private) != len(set(private)):
+        raise RuntimeError(f"duplicate private patch entries in {exclude_file}")
     return private
 
 
-def encrypt_file(openssl_bin: str, src: Path, dst: Path, key: str) -> None:
-    env = dict(os.environ)
-    env["MACOS_BUILD_KEY"] = key
+def encrypt_file(openssl_bin: str, src: Path, dst: Path, key_path: Path) -> None:
     cmd = [
         openssl_bin,
         "enc",
         *OPENSSL_CIPHER_ARGS,
         "-salt",
         "-pass",
-        "env:MACOS_BUILD_KEY",
+        f"file:{key_path}",
         "-in",
         str(src),
         "-out",
@@ -94,7 +164,6 @@ def encrypt_file(openssl_bin: str, src: Path, dst: Path, key: str) -> None:
     ]
     result = subprocess.run(
         cmd,
-        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -109,22 +178,19 @@ def encrypt_file(openssl_bin: str, src: Path, dst: Path, key: str) -> None:
         raise RuntimeError(f"encrypted output missing OpenSSL Salted__ header: {dst}")
 
 
-def verify_roundtrip(openssl_bin: str, src: Path, enc: Path, key: str) -> None:
-    env = dict(os.environ)
-    env["MACOS_BUILD_KEY"] = key
+def verify_roundtrip(openssl_bin: str, src: Path, enc: Path, key_path: Path) -> None:
     cmd = [
         openssl_bin,
         "enc",
         "-d",
         *OPENSSL_CIPHER_ARGS,
         "-pass",
-        "env:MACOS_BUILD_KEY",
+        f"file:{key_path}",
         "-in",
         str(enc),
     ]
     result = subprocess.run(
         cmd,
-        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -152,7 +218,8 @@ def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
         shutil.copy2(patch_file, public_dir / patch_file.name)
         count += 1
 
-    for subdir in ("v8", "skia", "build-fixes"):
+    # Note: build-fixes/ are committed directly in patches/build-fixes/ for all series.
+    for subdir in ("v8", "skia"):
         src_sub = source / subdir
         if src_sub.is_dir():
             dst_sub = public_dir / subdir
@@ -202,12 +269,13 @@ def stage_private(
         shutil.rmtree(private_dir)
     private_dir.mkdir(parents=True, exist_ok=True)
 
-    for idx, name in enumerate(private_list, start=1):
-        src = source / name
-        dst = private_dir / f"{idx:04d}.patch.enc"
-        encrypt_file(openssl_bin, src, dst, key)
-        if verify:
-            verify_roundtrip(openssl_bin, src, dst, key)
+    with temp_openssl_key_file(key) as key_path:
+        for idx, name in enumerate(private_list, start=1):
+            src = source / name
+            dst = private_dir / f"{idx:04d}.patch.enc"
+            encrypt_file(openssl_bin, src, dst, key_path)
+            if verify:
+                verify_roundtrip(openssl_bin, src, dst, key_path)
 
     return len(private_list)
 
@@ -218,8 +286,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--source",
-        required=True,
         type=Path,
+        default=None,
         help="Path to the v158 patch export directory containing PUBLIC-EXCLUDE.txt",
     )
     parser.add_argument(
@@ -227,6 +295,16 @@ def main() -> None:
         required=True,
         type=Path,
         help="Path to a file holding MACOS_BUILD_KEY (never passed on CLI or stdin)",
+    )
+    parser.add_argument(
+        "--generate-key",
+        action="store_true",
+        help="Generate a 32-random-byte ASCII key (no BOM) into --key-file",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow --generate-key to overwrite an existing --key-file",
     )
     parser.add_argument(
         "--repo-root",
@@ -246,10 +324,20 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    key_file = args.key_file.resolve()
+    if args.generate_key:
+        generate_key_file(key_file, force=args.force)
+        print(f"Generated 32-byte random ASCII key at {key_file}")
+        if args.source is None:
+            return
+
+    if args.source is None:
+        raise RuntimeError("--source is required unless --generate-key is used alone")
+
     source = args.source.resolve()
     repo_root = args.repo_root.resolve()
     openssl_bin = find_openssl(args.openssl)
-    key = read_key(args.key_file.resolve())
+    key = read_key(key_file)
     private_list = parse_private_exclude(source / "PUBLIC-EXCLUDE.txt")
     private_set = set(private_list)
 

@@ -4,27 +4,38 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 
 ## How to run
 
-1. **Stage patches locally (Windows)** before running `public` or `all` builds (`none` works with no staged patches):
+1. **Generate a key (once) and stage patches locally (Windows)** before running `public` or `all` builds (`none` uses the two committed build-fix patches in `patches/build-fixes/` and needs no extra staging):
    ```powershell
+   py -3 -I C:\Users\leofo\IdeaProjects\chromaphore-macos-build\tools\stage_patches.py `
+     --generate-key `
+     --key-file C:\path\to\macos-build.key
+
    py -3 -I C:\Users\leofo\IdeaProjects\chromaphore-macos-build\tools\stage_patches.py `
      --source C:\Users\leofo\IdeaProjects\NoDriver4j\chromium-patches\v158 `
      --key-file C:\path\to\macos-build.key
    ```
-   This copies public patches into `patches/public/` and encrypts each private patch listed in `PUBLIC-EXCLUDE.txt` into `private/NNNN.patch.enc` using OpenSSL `aes-256-cbc` + PBKDF2 (`600000` iterations, `sha256`).
+   `--generate-key` writes 32 random bytes (64 ASCII hex chars, no BOM). Staging copies public patches into `patches/public/` and encrypts each private patch listed in `PUBLIC-EXCLUDE.txt` into `private/NNNN.patch.enc` using OpenSSL `aes-256-cbc` + PBKDF2 (`600000` iterations, `sha256`).
 2. **Set the repository secret** (required only for `series: all`):
-   - `MACOS_BUILD_KEY`: exact contents of the key file passed to `--key-file`.
+   - `MACOS_BUILD_KEY`: exact ASCII contents of `--key-file` (at least 32 bytes).
 3. **Trigger the workflow** (`Actions -> Build Chromaphore (macOS arm64) -> Run workflow`) and pick `series`:
-   - `none`: base ungoogled-chromium (20 curated patches + 4 macOS build patches).
-   - `public`: adds `patches/public/` (main, `v8/`, `skia/`, reactive `build-fixes/`).
-   - `all`: decrypts and applies `private/*.enc` quietly and encrypts all intermediate build-state artifacts.
+   - `none`: base ungoogled-chromium (20 curated patches + 4 macOS build patches + 2 committed `patches/build-fixes/` patches).
+   - `public`: adds `patches/public/` (main, `v8/`, `skia/`).
+   - `all`: decrypts and applies `private/*.enc` quietly, suppresses private build/gn/codesign output into encrypted log artifacts, and encrypts all build-state and final package artifacts.
+4. **Resuming a chain** (if a build exceeds 16 chunks or a chunk fails):
+   - Re-trigger the workflow with `resume_run_id` set to the previous workflow run ID (and the same `series`). `prepare` is skipped; `build_01` downloads `chromaphore-src` and the latest non-expired `chromaphore-out-NN` from that run and continues.
 
 ## How the stages chain
 
-1. **`prepare`**: cleans up runner disk (136 GB free), streams Chromium `158.0.8127.36.tar.xz` directly into `$HOME/chromaphore-build/src`, fetches the `mac-arm` PGO profile, skipped GCS deps (`llvm-libclang`, `node_modules`), `esbuild` + `tsgo`, applies patches quietly, installs Chromium's own clang/Rust toolchains (`tools/clang/scripts/update.py`, `tools/rust/update_rust.py`), bootstraps `gn`, and runs `gn gen`. Uploads two artifacts:
-   - `chromaphore-src` (immutable source + toolchain, excluding `out/Default`, `retention-days: 3`)
-   - `chromaphore-out` (initial `out/Default`, `retention-days: 2`)
-2. **`build_01` .. `build_16`**: each job downloads `chromaphore-src` and `chromaphore-out`, runs `ninja -C out/Default -j 3 chrome chromedriver` (`concurrent_links=1` for 7 GB RAM) under a `5h15m` elapsed-time cap (`gtimeout`), then drops `src` and streams only `out/Default` back to `chromaphore-out` (`overwrite: true`). When ninja returns `0`, the job outputs `status=finished` and the remaining build slots are skipped.
-3. **`package`**: runs as soon as any build chunk finishes. Downloads `chromaphore-out`, ad-hoc signs `Chromium.app` (with `ungoogled-chromium-macos` entitlements) and `chromedriver` via `codesign --sign -`, verifies signatures, and uploads `chromaphore-158.0.8127.36-macos-arm64-<series>.tar.xz` (`retention-days: 3`, no releases). On a Mac, clear quarantine before first launch: `xattr -rc Chromium.app`.
+1. **`prepare`** (Python 3.13): cleans up runner disk (~136 GB free), streams Chromium `158.0.8127.36.tar.xz` directly into `$HOME/chromaphore-build/src`, fetches the `mac-arm` PGO profile, skipped GCS deps (`third_party/node/mac_arm64` pinned to Node v24.12.0, `node_modules`, `llvm-libclang`), `tools/clang/dsymutil/bin/dsymutil` (via the `dsymutil_mac_arm64` DEPS SHA-1), and `esbuild` + `tsgo`, applies patches, installs Chromium's clang/Rust toolchains (`tools/clang/scripts/update.py`, `tools/rust/update_rust.py`), exports `SDKROOT`, bootstraps `gn` (linked at `buildtools/mac/gn`), and runs `gn gen`. Uploads:
+   - `chromaphore-src` (immutable source + toolchain, excluding `out/Default`, `retention-days: 10`)
+   - `chromaphore-out-00` (initial `out/Default`, `retention-days: 10`)
+2. **`build_01` .. `build_16`** (Python 3.13): each job downloads `chromaphore-src` and its predecessor `chromaphore-out-(NN-1)` (or the latest `chromaphore-out-NN` from `resume_run_id` on `build_01`), exports `SDKROOT`, runs `ninja -C out/Default -j 3 chrome chromedriver` (`concurrent_links=1` for 7 GB RAM) under a `5h15m` elapsed-time cap (`gtimeout`), then drops `src` and streams `out/Default` (`zstd -3`) to a new `chromaphore-out-NN` artifact (`retention-days: 10`, no `overwrite: true` so earlier progress is never clobbered). When ninja returns `0`, the job outputs `status=finished` and the remaining build slots are skipped.
+3. **`package`** (Python 3.13): runs as soon as any build chunk finishes. Downloads the finished `chromaphore-out-NN`, ad-hoc signs `Chromium.app` (with `ungoogled-chromium-macos` entitlements) and `chromedriver` via `codesign --sign -`, verifies signatures, and uploads `chromaphore-158.0.8127.36-macos-arm64-<series>.tar.xz` (or `.tar.xz.enc` for `series: all`, `retention-days: 10`). On a Mac, clear quarantine before first launch: `xattr -rc Chromium.app`.
+
+## GN args notes
+
+- **`bundle_widevine_cdm`**: kept `true` in `args.macos.gn` to mirror the Windows/Linux configs; `prepare.sh` automatically flips it to `false` when `third_party/widevine/cdm/mac/arm64/libwidevinecdm.dylib` is absent on the runner. `enable_cdm_host_verification=false` because `third_party/widevine/scripts/signature_generator.py` is absent from release tarballs.
+- **`dsymutil`**: `prepare.sh` fetches `tools/clang/dsymutil/bin/dsymutil` using `dsymutil.arm64.sha1` from `chromium-browser-clang` (matching the `dsymutil_mac_arm64` DEPS hook) so official-build `enable_dsyms` works without `depot_tools`/`gsutil` and without `save_unstripped_output=true` disk bloat.
 
 ## Source acquisition choice
 
@@ -41,6 +52,9 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 
 ## Security
 
-- Private patches never appear unencrypted in git, logs, or artifacts.
-- For `series: all`, both `chromaphore-src` and `chromaphore-out` are stream-encrypted (`tar | zstd | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`) with `MACOS_BUILD_KEY` passed only via environment variable; for `none` and `public`, encryption is a no-op.
-- Patching runs quietly (`patch -s`, output suppressed for private patches) and `set -x` is never used.
+- Private patches, file names, and source lines never appear unencrypted in git, public logs, or artifacts.
+- `MACOS_BUILD_KEY` is written to a `0600` file in `$RUNNER_TEMP` in a dedicated early step, unset from the environment, passed to OpenSSL only via `-pass file:`, and removed in a `finally` (`if: always()`) step.
+- For `series: all`:
+  - `chromaphore-src`, `chromaphore-out-NN`, and the final `.tar.xz.enc` package are stream-encrypted (`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`).
+  - Post-patch toolchain output, `gn bootstrap`, `gn gen`, `ninja`, `codesign`, and `tar` output are captured to private log files, encrypted, and uploaded as `chromaphore-log-{prepare,build-NN,package}` (even on failure). Public job logs show only numeric ninja progress (`[done/total pct%]`) and final pass/fail status.
+- `set -x` is never used.

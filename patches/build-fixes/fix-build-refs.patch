@@ -1,0 +1,28 @@
+# fix-build-refs: drop build-graph references to targets/files absent from
+# our unpruned / small-checkout source, so `gn gen` can load the graph. They
+# are the ones upstream's fix-building-with-prunned-binaries.patch removes,
+# which we skip. Applied when `gn gen` says "Unable to load .../BUILD.gn".
+# Regenerated against 158.0.8127.36 on 2026-11-22 (the v158 cycle's lead
+# session): the same three lines as since v152; only positions moved
+# (chrome/test/BUILD.gn 4857 -> 2335, chrome/BUILD.gn 1044 -> 1052).
+--- a/chrome/test/BUILD.gn
++++ b/chrome/test/BUILD.gn
+@@ -2335,7 +2335,6 @@
+       data_deps += [
+         "//chrome/test:load_library_perf_tests",
+         "//components/tracing:tracing_perftests",
+-        "//components/variations/test_data/cipd:single_group_per_study_prefer_existing_behavior_seed",
+         "//testing:run_perf_test",
+         "//ui/views:views_perftests",
+       ]
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -1052,8 +1052,6 @@
+ 
+   bundle_data("chrome_framework_resources") {
+     sources = [
+-      "//ui/gl/resources/angle-metal/gpu_shader_cache.bin",
+-
+       # This image is used to badge the lock icon in the
+       # authentication dialogs, such as those used for installation
+       # from disk image and Keystone promotion (if so enabled).  It
