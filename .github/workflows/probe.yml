@@ -1,0 +1,45 @@
+name: Probe runner
+
+# Reports what a free GitHub-hosted macOS arm64 runner offers for a Chromium build:
+# OS, Xcode versions and SDKs, cores, memory, and disk before and after freeing space.
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Machine
+        run: |
+          sw_vers
+          uname -m
+          echo "cpus: $(sysctl -n hw.ncpu)  perf: $(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null)  memory GB: $(( $(sysctl -n hw.memsize) / 1073741824 ))"
+      - name: Xcode and SDKs
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i macos || true
+          ls "$(xcode-select -p)/Platforms/MacOSX.platform/Developer/SDKs" || true
+          xcrun --find metal >/dev/null 2>&1 && echo "metal toolchain: present" || echo "metal toolchain: missing"
+      - name: Disk before cleanup
+        run: |
+          df -h /
+          df -h "$GITHUB_WORKSPACE"
+      - name: Free space (same cleanup ungoogled-chromium-macos does, plus spare Xcodes and simulators)
+        run: |
+          sudo rm -rf "$ANDROID_HOME" || true
+          current="$(xcode-select -p | sed 's#/Contents/Developer##')"
+          for x in /Applications/Xcode*.app; do [ "$x" = "$current" ] || sudo rm -rf "$x"; done
+          xcrun simctl delete all >/dev/null 2>&1 || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* || true
+          df -h /
+      - name: Tools
+        run: |
+          python3 --version; git --version; brew --version | head -1
+          which ninja node go gperf || true
