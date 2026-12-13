@@ -96,6 +96,10 @@ curl -fsSL --retry 5 --retry-delay 10 -o "$SRC_DIR/chrome/build/pgo_profiles/$PG
 ls -lh "$SRC_DIR/chrome/build/pgo_profiles/$PGO_NAME"
 
 log "Fetching skipped macOS arm64 GCS deps (including pinned Node v24.12.0)"
+# The release tarball is made on a Linux host, so its third_party/llvm-libclang holds the Linux libclang.
+# fetch_gcs_deps.py leaves any non-empty folder alone, so clear it to get the Mac_arm64 object
+# (V8's metagen step needs lib/libclang.dylib; run 49098124951 build chunk 01 failed without it).
+rm -rf "$SRC_DIR/third_party/llvm-libclang"
 python3 "$REPO_ROOT/tools/fetch_gcs_deps.py" "$SRC_DIR" \
   third_party/node/mac_arm64 \
   third_party/node/node_modules \
@@ -103,6 +107,8 @@ python3 "$REPO_ROOT/tools/fetch_gcs_deps.py" "$SRC_DIR" \
   third_party/llvm-libclang
 [ -x "$SRC_DIR/third_party/node/mac_arm64/node-darwin-arm64/bin/node" ] \
   || die "Expected GCS-fetched Node binary missing at third_party/node/mac_arm64/node-darwin-arm64/bin/node"
+[ -f "$SRC_DIR/third_party/llvm-libclang/lib/libclang.dylib" ] \
+  || { ls -R "$SRC_DIR/third_party/llvm-libclang" | head -20; die "Expected third_party/llvm-libclang/lib/libclang.dylib"; }
 
 log "Fetching macOS arm64 dsymutil (DEPS hook dsymutil_mac_arm64)"
 DSYM_SHA1_FILE="$SRC_DIR/tools/clang/dsymutil/bin/dsymutil.arm64.sha1"
@@ -230,6 +236,19 @@ link_system_tools
 cd "$SRC_DIR"
 run_quiet_if_all "gn gen" "$PREPARE_LOG" \
   ./out/Default/gn gen out/Default --fail-on-unused-args
+
+# A ninja dry run finds every input that is missing and has no rule (a prebuilt the tarball lacks) in about
+# a minute, instead of one per failed build chunk. It runs no commands. Its output names every target,
+# so it goes to a file; only ninja's own error lines are shown, and only when SERIES is not all.
+log "Checking the build graph for missing inputs (ninja dry run)"
+DRYRUN_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/ninja-dryrun.log"
+if ! ninja -C out/Default -n chrome chromedriver > "$DRYRUN_LOG" 2>&1; then
+  if [ "$SERIES" != "all" ]; then
+    grep -E '^ninja: (error|fatal)' "$DRYRUN_LOG" | head -20 || true
+  fi
+  die "ninja dry run failed: an input is missing (see above, or the encrypted log for series=all)"
+fi
+log "ninja dry run passed"
 
 rm -rf "$INFRA_DIR"
 
