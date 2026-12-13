@@ -86,8 +86,14 @@ curl -fSL --retry 5 --retry-delay 10 "$TARBALL_URL" | tar -xJ -C "$SRC_DIR" --st
 df -h /
 
 log "Fetching mac-arm PGO profile"
-(cd "$SRC_DIR" && python3 tools/update_pgo_profiles.py --target mac-arm update \
-  --gs-url-base=chromium-optimization-profiles/pgo_profiles)
+# tools/update_pgo_profiles.py downloads through depot_tools' gsutil, which needs luci-auth (not on the runner).
+# The bucket is public, so fetch the same file over HTTPS into the same place (chrome/build/pgo_profiles/).
+PGO_NAME="$(head -n 1 "$SRC_DIR/chrome/build/mac-arm.pgo.txt" | tr -d '[:space:]')"
+[ -n "$PGO_NAME" ] || die "chrome/build/mac-arm.pgo.txt names no profile"
+mkdir -p "$SRC_DIR/chrome/build/pgo_profiles"
+curl -fsSL --retry 5 --retry-delay 10 -o "$SRC_DIR/chrome/build/pgo_profiles/$PGO_NAME" \
+  "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/$PGO_NAME"
+ls -lh "$SRC_DIR/chrome/build/pgo_profiles/$PGO_NAME"
 
 log "Fetching skipped macOS arm64 GCS deps (including pinned Node v24.12.0)"
 python3 "$REPO_ROOT/tools/fetch_gcs_deps.py" "$SRC_DIR" \
