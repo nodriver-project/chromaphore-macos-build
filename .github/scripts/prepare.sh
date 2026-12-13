@@ -241,7 +241,7 @@ run_quiet_if_all "gn gen" "$PREPARE_LOG" \
 # a minute, instead of one per failed build chunk. It runs no commands. Its output names every target,
 # so it goes to a file; only ninja's own error lines are shown, and only when SERIES is not all.
 log "Checking the build graph for missing inputs (ninja dry run)"
-DRYRUN_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/ninja-dryrun.log"
+if [ "$SERIES" = "all" ]; then DRYRUN_LOG="$PRIVATE_LOG_DIR/ninja-dryrun.log"; else DRYRUN_LOG="$RUNNER_TEMP/ninja-dryrun.log"; fi
 if ! ninja -C out/Default -n chrome chromedriver > "$DRYRUN_LOG" 2>&1; then
   if [ "$SERIES" != "all" ]; then
     grep -E '^ninja: (error|fatal)' "$DRYRUN_LOG" | head -20 || true
