@@ -208,6 +208,8 @@ if [ "$SERIES" = "all" ]; then
   PRIV_TMP=""
 fi
 
+apply_fixups
+
 PREPARE_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/prepare.log"
 
 log "Fetching Chromium's prebuilt clang and Rust toolchains for macOS arm64"

@@ -33,6 +33,7 @@ mkdir -p "$SRC_DIR/out"
 unpack_dir "$ARTIFACT_OUT_IN_DIR" "chromaphore-out" "$SRC_DIR/out"
 df -h /
 
+apply_fixups
 link_system_tools
 setup_toolchain_env
 

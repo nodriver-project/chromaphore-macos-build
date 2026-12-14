@@ -192,6 +192,55 @@ unpack_dir() {
   fi
 }
 
+# apply_fixups: source fixes on top of the patch series, safe to repeat. prepare.sh calls it, and so does
+# every build chunk, so a fix pushed after a run's source was packed reaches a resumed run without a new
+# prepare and without recompiling what is already built.
+#   1. Binary files of the public series. BSD patch skips "GIT binary patch" hunks without an error
+#      (run 49147920172: the Markdown viewer's fonts were missing), so git apply adds each one.
+#   2. patches/mac-port/*.patch: macOS port fixes that are not yet folded into the series.
+# File times are kept stable across chunks (a stamp per patch version lives in out/Default/.fixups), so
+# ninja rebuilds a fixed file once, not in every chunk.
+apply_fixups() {
+  [ "${SERIES:-none}" != "none" ] || return 0
+  local stamp_dir="$OUT_DIR/.fixups" p f sha stamp added=0
+  mkdir -p "$stamp_dir"
+  shopt -s nullglob
+  local series_patches=("$REPO_ROOT"/patches/public/0*.patch)
+  local port_patches=("$REPO_ROOT"/patches/mac-port/*.patch)
+  shopt -u nullglob
+
+  for p in "${series_patches[@]}"; do
+    grep -q '^GIT binary patch' "$p" || continue
+    while IFS= read -r f; do
+      [ -e "$SRC_DIR/$f" ] && continue
+      (cd "$SRC_DIR" && git apply -p1 --include="$f" "$p") \
+        || die "Could not add binary file $f from $(basename "$p")"
+      # An old fixed time: the file is new to the build either way, and must never look newer than
+      # outputs a previous chunk already made from it.
+      touch -t 202601010000 "$SRC_DIR/$f"
+      added=$((added + 1))
+    done < <(awk '/^diff --git a\//{path=substr($3,3)} /^GIT binary patch/{print path}' "$p")
+  done
+  [ "$added" -eq 0 ] || log "Fixups: added $added binary files the patch tool had skipped"
+
+  for p in "${port_patches[@]}"; do
+    if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$p" </dev/null >/dev/null 2>&1; then
+      continue  # this source already has it
+    fi
+    if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null; then
+      die "Mac-port patch failed dry-run: $(basename "$p")"
+    fi
+    patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null
+    sha="$(shasum -a 256 "$p" | cut -c1-16)"
+    stamp="$stamp_dir/$(basename "$p").$sha"
+    [ -e "$stamp" ] || : > "$stamp"
+    while IFS= read -r f; do
+      touch -r "$stamp" "$SRC_DIR/$f"
+    done < <(sed -n 's#^+++ b/##p' "$p")
+    log "Fixups: applied $(basename "$p")"
+  done
+}
+
 # Links Homebrew host tools (and bootstrapped gn) where Chromium expects its binaries. Idempotent.
 # Node is fetched directly from Chromium's GCS bucket via tools/fetch_gcs_deps.py (v24.12.0).
 link_system_tools() {

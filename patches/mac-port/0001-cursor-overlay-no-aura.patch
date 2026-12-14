@@ -1,0 +1,132 @@
+diff --git a/content/browser/devtools/cdp_cursor_overlay.cc b/content/browser/devtools/cdp_cursor_overlay.cc
+index 65eeeb2..f0e3904 100644
+--- a/content/browser/devtools/cdp_cursor_overlay.cc
++++ b/content/browser/devtools/cdp_cursor_overlay.cc
+@@ -21,7 +21,9 @@
+ #include "third_party/skia/include/core/SkPaint.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "third_party/skia/include/core/SkRect.h"
++#if defined(USE_AURA)
+ #include "ui/aura/window.h"
++#endif
+ #include "ui/compositor/layer.h"
+ #include "ui/compositor/layer_textured.h"
+ #include "ui/compositor/paint_context.h"
+@@ -158,8 +160,14 @@ CdpCursorOverlay* CdpCursorOverlay::ForRecording(WebContents* web_contents) {
+ CdpCursorOverlay::CdpCursorOverlay(WebContents* web_contents)
+     : WebContentsObserver(web_contents),
+       WebContentsUserData<CdpCursorOverlay>(*web_contents),
++#if defined(USE_AURA)
+       draws_on_window_(base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kShowCdpCursor)) {}
++#else
++      // Without Aura (macOS) there is no window layer to draw on yet: the
++      // overlay tracks the pointer for recordings and frame streams only.
++      draws_on_window_(false) {}
++#endif
+ 
+ CdpCursorOverlay::~CdpCursorOverlay() {
+   Detach();
+@@ -176,11 +184,24 @@ void CdpCursorOverlay::Follow() {
+   if (!view || view->IsRenderWidgetHostViewChildFrame()) {
+     return;
+   }
++#if defined(USE_AURA)
+   aura::Window* window = view->GetNativeView();
+   if (!window || window == attached_window_) {
+     return;  // nowhere to draw yet, or drawing there already
+   }
+   AttachTo(widget_host, window);
++#else
++  // The tab's input router is what the overlay follows here; one router
++  // serves the tab for its whole life, so attach to it once.
++  input::RenderWidgetHostInputEventRouter* router =
++      widget_host->delegate()
++          ? widget_host->delegate()->GetInputEventRouter()
++          : nullptr;
++  if (!router || router == router_.get()) {
++    return;
++  }
++  AttachTo(widget_host, nullptr);
++#endif
+ }
+ 
+ void CdpCursorOverlay::RenderFrameHostChanged(RenderFrameHost* old_host,
+@@ -217,6 +238,7 @@ void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
+     }
+   }
+ 
++#if defined(USE_AURA)
+   attached_window_ = window;
+   window->AddObserver(this);
+ 
+@@ -249,6 +271,7 @@ void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
+   window->layer()->StackAtTop(cursor_layer_.get());
+   window->layer()->Add(click_layer_.get());
+   window->layer()->StackAtTop(click_layer_.get());
++#endif  // defined(USE_AURA)
+ }
+ 
+ void CdpCursorOverlay::Detach() {
+@@ -260,6 +283,7 @@ void CdpCursorOverlay::Detach() {
+   }
+   router_.reset();
+ 
++#if defined(USE_AURA)
+   if (attached_window_) {
+     attached_window_->RemoveObserver(this);
+     if (cursor_layer_ && cursor_layer_->parent()) {
+@@ -270,6 +294,7 @@ void CdpCursorOverlay::Detach() {
+     }
+     attached_window_ = nullptr;
+   }
++#endif
+ 
+   cursor_layer_.reset();
+   click_layer_.reset();
+@@ -291,9 +316,11 @@ void CdpCursorOverlay::OnMouseEventRouted(const blink::WebMouseEvent& event) {
+   }
+ }
+ 
++#if defined(USE_AURA)
+ void CdpCursorOverlay::OnWindowDestroying(aura::Window* window) {
+   Detach();
+ }
++#endif
+ 
+ void CdpCursorOverlay::MoveCursorTo(float dip_x, float dip_y) {
+   // A point that is not finite is nowhere on the page: the cursor stays where
+diff --git a/content/browser/devtools/cdp_cursor_overlay.h b/content/browser/devtools/cdp_cursor_overlay.h
+index 2df721d..a388602 100644
+--- a/content/browser/devtools/cdp_cursor_overlay.h
++++ b/content/browser/devtools/cdp_cursor_overlay.h
+@@ -18,7 +18,9 @@
+ #include "content/public/browser/web_contents_observer.h"
+ #include "content/public/browser/web_contents_user_data.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#if defined(USE_AURA)
+ #include "ui/aura/window_observer.h"
++#endif
+ #include "ui/compositor/layer_delegate.h"
+ #include "ui/gfx/geometry/point_f.h"
+ 
+@@ -57,7 +59,9 @@ class RenderWidgetHostImpl;
+ class CdpCursorOverlay
+     : public WebContentsObserver,
+       public WebContentsUserData<CdpCursorOverlay>,
++#if defined(USE_AURA)
+       public aura::WindowObserver,
++#endif
+       public input::RenderWidgetHostInputEventRouter::MouseEventRouteObserver {
+  public:
+   // The tab's overlay, made on first use; null without --show-cdp-cursor.
+@@ -123,7 +127,9 @@ class CdpCursorOverlay
+   void OnMouseEventRouted(const blink::WebMouseEvent& event) override;
+ 
+   // aura::WindowObserver:
++#if defined(USE_AURA)
+   void OnWindowDestroying(aura::Window* window) override;
++#endif
+ 
+  private:
+   friend class WebContentsUserData<CdpCursorOverlay>;
