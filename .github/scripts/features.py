@@ -21,11 +21,13 @@ import json
 import plistlib
 import shutil
 import socketserver
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -135,9 +137,11 @@ TYPING_HTML = """<!doctype html>
 </style>
 </head>
 <body>
-  <input id="type-input" type="text" placeholder="Type here">
+  <input id="type-input-1" type="text" placeholder="Type here 1">
+  <input id="type-input-2" type="text" placeholder="Type here 2">
   <input id="chord-input" type="text" placeholder="Chord here">
   <input id="paste-input" type="text" placeholder="Paste here">
+  <input id="paste-chord-input" type="text" placeholder="Paste Cmd+V here">
   <script>
     window.__keyEvents = [];
     for (const ev of ['keydown', 'keyup', 'input', 'paste']) {
@@ -440,61 +444,606 @@ def make_result(
 
 
 # ---------------------------------------------------------------------------
+# Pointer tracking helpers (matching chromaphore-mcp/server/src/actions.ts)
+# ---------------------------------------------------------------------------
+
+def get_view_centre(cdp: CDPClient, session_id: str) -> dict[str, float]:
+    metrics = cdp.call("Page.getLayoutMetrics", {}, session_id=session_id, timeout=10.0)
+    vp = metrics.get("cssVisualViewport") or metrics.get("visualViewport") or {}
+    w = float(vp.get("clientWidth") or 800)
+    h = float(vp.get("clientHeight") or 600)
+    return {"x": float(round(w / 2)), "y": float(round(h / 2))}
+
+
+def call_with_pointer(
+    cdp: CDPClient,
+    session_id: str,
+    method: str,
+    params: dict[str, Any],
+    pointer_state: dict[str, float | None],
+    *,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Mirrors withPointer / pointerParams in actions.ts."""
+    if pointer_state.get("x") is None or pointer_state.get("y") is None:
+        centre = get_view_centre(cdp, session_id)
+        pointer_state["x"] = centre["x"]
+        pointer_state["y"] = centre["y"]
+
+    def _send() -> dict[str, Any]:
+        full = dict(params)
+        full["pointerX"] = pointer_state["x"]
+        full["pointerY"] = pointer_state["y"]
+        return cdp.call(method, full, session_id=session_id, timeout=timeout)
+
+    try:
+        res = _send()
+    except CDPError as exc:
+        if "outside the page's view" not in (exc.message or ""):
+            raise
+        centre = get_view_centre(cdp, session_id)
+        pointer_state["x"] = centre["x"]
+        pointer_state["y"] = centre["y"]
+        res = _send()
+
+    if isinstance(res, dict):
+        if res.get("x") is not None and res.get("y") is not None:
+            pointer_state["x"] = float(res["x"])
+            pointer_state["y"] = float(res["y"])
+        elif res.get("pointerX") is not None and res.get("pointerY") is not None:
+            pointer_state["x"] = float(res["pointerX"])
+            pointer_state["y"] = float(res["pointerY"])
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Stdlib MP4 box parser (ISO/IEC 14496-12)
+# ---------------------------------------------------------------------------
+
+def _iter_mp4_boxes(data: bytes, start: int, end: int) -> list[tuple[str, int, int]]:
+    boxes: list[tuple[str, int, int]] = []
+    pos = start
+    while pos + 8 <= end:
+        size, raw_type = struct.unpack_from(">I4s", data, pos)
+        hdr = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", data, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        box_type = raw_type.decode("latin-1", errors="replace")
+        boxes.append((box_type, pos + hdr, pos + size))
+        pos += size
+    return boxes
+
+
+def parse_mp4_boxes(mp4_path: Path) -> dict[str, Any]:
+    """Parses MP4 boxes with stdlib only: track count, video/audio codecs, dimensions, duration."""
+    if not mp4_path.is_file():
+        return {"parsed": False, "error": "file missing"}
+    data = mp4_path.read_bytes()
+    size = len(data)
+    if size < 12:
+        return {"parsed": False, "error": "file too small"}
+
+    top_boxes = _iter_mp4_boxes(data, 0, size)
+    top_types = [b[0] for b in top_boxes]
+    ftyp_ok = any(b[0] == "ftyp" for b in top_boxes)
+
+    moov_duration_sec: float | None = None
+    moov_timescale: int | None = None
+    tracks: list[dict[str, Any]] = []
+    video_codec: str | None = None
+    audio_codec: str | None = None
+    video_width: int | None = None
+    video_height: int | None = None
+
+    for btype, bstart, bend in top_boxes:
+        if btype != "moov":
+            continue
+        for mtype, mstart, mend in _iter_mp4_boxes(data, bstart, bend):
+            if mtype == "mvhd" and mend - mstart >= 20:
+                version = data[mstart]
+                if version == 0 and mend - mstart >= 20:
+                    timescale, duration = struct.unpack_from(">II", data, mstart + 12)
+                    moov_timescale = timescale
+                    if timescale > 0:
+                        moov_duration_sec = round(duration / timescale, 3)
+                elif version == 1 and mend - mstart >= 32:
+                    timescale, duration = struct.unpack_from(">IQ", data, mstart + 20)
+                    moov_timescale = timescale
+                    if timescale > 0:
+                        moov_duration_sec = round(duration / timescale, 3)
+            elif mtype == "mvex":
+                for xtype, xstart, xend in _iter_mp4_boxes(data, mstart, mend):
+                    if xtype == "mehd" and xend - xstart >= 8 and (moov_duration_sec is None or moov_duration_sec == 0):
+                        ver = data[xstart]
+                        if ver == 0 and xend - xstart >= 8 and moov_timescale:
+                            frag_dur = struct.unpack_from(">I", data, xstart + 4)[0]
+                            moov_duration_sec = round(frag_dur / moov_timescale, 3)
+                        elif ver == 1 and xend - xstart >= 12 and moov_timescale:
+                            frag_dur = struct.unpack_from(">Q", data, xstart + 4)[0]
+                            moov_duration_sec = round(frag_dur / moov_timescale, 3)
+            elif mtype == "trak":
+                track_info: dict[str, Any] = {
+                    "handler": None,
+                    "codec": None,
+                    "width": None,
+                    "height": None,
+                    "duration_sec": None,
+                }
+                tkhd_w: int | None = None
+                tkhd_h: int | None = None
+                for ttype, tstart, tend in _iter_mp4_boxes(data, mstart, mend):
+                    if ttype == "tkhd" and tend - tstart >= 84:
+                        ver = data[tstart]
+                        wh_off = tstart + (76 if ver == 0 else 88)
+                        if wh_off + 8 <= tend:
+                            w_fixed, h_fixed = struct.unpack_from(">II", data, wh_off)
+                            tkhd_w = w_fixed >> 16
+                            tkhd_h = h_fixed >> 16
+                    elif ttype == "mdia":
+                        for dtype, dstart, dend in _iter_mp4_boxes(data, tstart, tend):
+                            if dtype == "mdhd" and dend - dstart >= 20:
+                                ver = data[dstart]
+                                if ver == 0 and dend - dstart >= 20:
+                                    ts, dur = struct.unpack_from(">II", data, dstart + 12)
+                                    if ts > 0:
+                                        track_info["duration_sec"] = round(dur / ts, 3)
+                                elif ver == 1 and dend - dstart >= 32:
+                                    ts, dur = struct.unpack_from(">IQ", data, dstart + 20)
+                                    if ts > 0:
+                                        track_info["duration_sec"] = round(dur / ts, 3)
+                            elif dtype == "hdlr" and dend - dstart >= 12:
+                                track_info["handler"] = data[dstart + 8 : dstart + 12].decode("latin-1", errors="replace")
+                            elif dtype == "minf":
+                                for ftype, fstart, fend in _iter_mp4_boxes(data, dstart, dend):
+                                    if ftype != "stbl":
+                                        continue
+                                    for stype, sstart, send in _iter_mp4_boxes(data, fstart, fend):
+                                        if stype == "stsd" and send - sstart >= 16:
+                                            entry_count = struct.unpack_from(">I", data, sstart + 4)[0]
+                                            if entry_count >= 1:
+                                                entry_start = sstart + 8
+                                                entry_size, fourcc = struct.unpack_from(">I4s", data, entry_start)
+                                                codec = fourcc.decode("latin-1", errors="replace")
+                                                track_info["codec"] = codec
+                                                if track_info["handler"] == "vide" and entry_start + 36 <= min(send, entry_start + entry_size):
+                                                    vw, vh = struct.unpack_from(">HH", data, entry_start + 32)
+                                                    if vw > 0 and vh > 0:
+                                                        track_info["width"] = vw
+                                                        track_info["height"] = vh
+                if track_info["handler"] == "vide":
+                    if track_info["width"] is None and tkhd_w:
+                        track_info["width"] = tkhd_w
+                    if track_info["height"] is None and tkhd_h:
+                        track_info["height"] = tkhd_h
+                    if video_codec is None and track_info["codec"]:
+                        video_codec = track_info["codec"]
+                    if video_width is None and track_info["width"]:
+                        video_width = track_info["width"]
+                    if video_height is None and track_info["height"]:
+                        video_height = track_info["height"]
+                elif track_info["handler"] == "soun":
+                    if audio_codec is None and track_info["codec"]:
+                        audio_codec = track_info["codec"]
+                tracks.append(track_info)
+
+    duration_sec = moov_duration_sec
+    if (duration_sec is None or duration_sec == 0) and tracks:
+        durs = [t["duration_sec"] for t in tracks if isinstance(t.get("duration_sec"), (int, float)) and t["duration_sec"] > 0]
+        if durs:
+            duration_sec = max(durs)
+
+    return {
+        "parsed": True,
+        "ftyp_ok": ftyp_ok,
+        "top_boxes": top_types,
+        "track_count": len(tracks),
+        "video_codec": video_codec,
+        "width": video_width,
+        "height": video_height,
+        "audio_codec": audio_codec,
+        "duration_sec": duration_sec,
+        "tracks": tracks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stdlib PNG helpers (dimensions, pixel decode/diff, sips crop with fallback)
+# ---------------------------------------------------------------------------
+
+def read_png_dimensions(png_path: Path) -> tuple[int, int] | None:
+    if not png_path.is_file():
+        return None
+    head = png_path.read_bytes()[:24]
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", head[16:24])
+    return int(w), int(h)
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_pixels(png_path: Path) -> tuple[int, int, int, int, list[bytearray]] | None:
+    """Decodes an 8-bit non-interlaced PNG into (width, height, color_type, bpp, rows)."""
+    raw = png_path.read_bytes()
+    if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = 0
+    idat_parts: list[bytes] = []
+    while pos + 12 <= len(raw):
+        length = struct.unpack_from(">I", raw, pos)[0]
+        ctype = raw[pos + 4 : pos + 8]
+        chunk_data = raw[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR" and len(chunk_data) >= 13:
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk_data[:13])
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif ctype == b"IEND":
+            break
+    if width <= 0 or height <= 0 or bit_depth != 8 or interlace != 0:
+        return None
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = channels_map.get(color_type)
+    if bpp is None:
+        return None
+    stride = width * bpp
+    try:
+        inflated = zlib.decompress(b"".join(idat_parts))
+    except Exception:
+        return None
+    if len(inflated) < height * (1 + stride):
+        return None
+
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    idx = 0
+    for _ in range(height):
+        filt = inflated[idx]
+        idx += 1
+        src = inflated[idx : idx + stride]
+        idx += stride
+        cur = bytearray(stride)
+        if filt == 0:
+            cur[:] = src
+        elif filt == 1:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif filt == 2:
+            for i in range(stride):
+                cur[i] = (src[i] + prev[i]) & 0xFF
+        elif filt == 3:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filt == 4:
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            return None
+        rows.append(cur)
+        prev = cur
+    return width, height, color_type, bpp, rows
+
+
+def _png_chunk(ctype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+
+def write_png_pixels(png_path: Path, width: int, height: int, color_type: int, rows: list[bytearray]) -> None:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)  # filter type 0 (None)
+        raw.extend(row)
+    compressed = zlib.compress(bytes(raw), level=6)
+    data = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", compressed) + _png_chunk(b"IEND", b"")
+    png_path.write_bytes(data)
+
+
+def crop_png_image(
+    src_path: Path,
+    dst_path: Path,
+    crop_x: int,
+    crop_y: int,
+    crop_w: int,
+    crop_h: int,
+) -> dict[str, Any]:
+    """Crops a PNG using macOS sips when available, falling back to pure-Python stdlib PNG cropping."""
+    sips = shutil.which("sips")
+    if sips:
+        # sips takes --cropOffset <offsetY> <offsetX> --cropToHeightWidth <pixelsH> <pixelsW>
+        rc, out = run_cmd(
+            [
+                sips,
+                "--cropOffset",
+                str(crop_y),
+                str(crop_x),
+                "--cropToHeightWidth",
+                str(crop_h),
+                str(crop_w),
+                str(src_path),
+                "--out",
+                str(dst_path),
+            ],
+            timeout=20.0,
+        )
+        if rc == 0 and dst_path.is_file() and dst_path.stat().st_size > 0:
+            dims = read_png_dimensions(dst_path)
+            return {"ok": True, "tool": "sips", "dimensions": list(dims) if dims else None}
+        sips_err = f"rc={rc}: {out}"
+    else:
+        sips_err = "sips not found"
+
+    decoded = decode_png_pixels(src_path)
+    if decoded is None:
+        return {"ok": False, "tool": "stdlib", "error": f"sips failed ({sips_err}) and stdlib PNG decode failed"}
+    w, h, color_type, bpp, rows = decoded
+    x0 = max(0, min(w, crop_x))
+    y0 = max(0, min(h, crop_y))
+    x1 = max(x0, min(w, x0 + crop_w))
+    y1 = max(y0, min(h, y0 + crop_h))
+    cropped_rows = [bytearray(rows[y][x0 * bpp : x1 * bpp]) for y in range(y0, y1)]
+    write_png_pixels(dst_path, x1 - x0, y1 - y0, color_type, cropped_rows)
+    return {"ok": True, "tool": "stdlib", "dimensions": [x1 - x0, y1 - y0]}
+
+
+def compare_png_files(path_a: Path, path_b: Path) -> dict[str, Any]:
+    """Compares two PNGs at the pixel level (stdlib), falling back to SHA-256 if decode fails."""
+    if not path_a.is_file() or not path_b.is_file():
+        return {"ok": False, "changed": False, "method": "missing"}
+    dec_a = decode_png_pixels(path_a)
+    dec_b = decode_png_pixels(path_b)
+    if dec_a is not None and dec_b is not None:
+        wa, ha, _, bppa, rows_a = dec_a
+        wb, hb, _, bppb, rows_b = dec_b
+        if wa == wb and ha == hb and bppa == bppb:
+            total = wa * ha
+            diff_pixels = 0
+            for y in range(ha):
+                ra = rows_a[y]
+                rb = rows_b[y]
+                if ra == rb:
+                    continue
+                for x in range(0, wa * bppa, bppa):
+                    if ra[x : x + bppa] != rb[x : x + bppa]:
+                        diff_pixels += 1
+            return {
+                "ok": True,
+                "changed": diff_pixels > 0,
+                "diff_pixels": diff_pixels,
+                "total_pixels": total,
+                "dimensions": [wa, ha],
+                "method": "pixels",
+            }
+    sha_a = hashlib.sha256(path_a.read_bytes()).hexdigest()
+    sha_b = hashlib.sha256(path_b.read_bytes()).hexdigest()
+    return {
+        "ok": True,
+        "changed": sha_a != sha_b,
+        "sha_before": sha_a,
+        "sha_after": sha_b,
+        "method": "sha256",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Feature checks (1-12)
 # ---------------------------------------------------------------------------
 
-def test_pointer_input(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dict[str, Any]:
+def _summarize_mouse_events(events: list[dict[str, Any]]) -> dict[str, Any]:
+    mm_events = [e for e in events if e.get("type") == "mousemove"]
+    click_types = [e.get("type") for e in events if e.get("type") in ("mousedown", "mouseup", "click")]
+    all_trusted = bool(events) and all(e.get("isTrusted") is True for e in events)
+    screen_differs = any(
+        (e.get("screenX") is not None and e.get("clientX") is not None and e["screenX"] != e["clientX"])
+        or (e.get("screenY") is not None and e.get("clientY") is not None and e["screenY"] != e["clientY"])
+        for e in events
+    )
+    sample_coords = None
+    if mm_events:
+        last_mm = mm_events[-1]
+        sample_coords = {
+            "clientX": last_mm.get("clientX"),
+            "clientY": last_mm.get("clientY"),
+            "screenX": last_mm.get("screenX"),
+            "screenY": last_mm.get("screenY"),
+        }
+    elif events:
+        last_ev = events[-1]
+        sample_coords = {
+            "clientX": last_ev.get("clientX"),
+            "clientY": last_ev.get("clientY"),
+            "screenX": last_ev.get("screenX"),
+            "screenY": last_ev.get("screenY"),
+        }
+    return {
+        "event_count": len(events),
+        "mousemove_count": len(mm_events),
+        "click_order": click_types,
+        "all_trusted": all_trusted,
+        "screen_differs_from_client": screen_differs,
+        "sample_coords": sample_coords,
+    }
+
+
+def test_pointer_input(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    pointer_state: dict[str, float | None] = {"x": None, "y": None}
+    persona: dict[str, Any] = {}
+    btn_rect: dict[str, Any] | None = None
+
     try:
         navigate_and_wait(cdp, session_id, f"{base_url}/pointer", timeout=20.0)
-        persona = cdp.call("Input.probeMovementPersona", {}, session_id=session_id, timeout=10.0)
-
-        rect = eval_js(
+        try:
+            persona = cdp.call("Input.probeMovementPersona", {}, session_id=session_id, timeout=10.0)
+        except Exception:
+            persona = {}
+        centre = get_view_centre(cdp, session_id)
+        pointer_state["x"] = centre["x"]
+        pointer_state["y"] = centre["y"]
+        btn_rect = eval_js(
             cdp,
             session_id,
             "(() => { const r = document.getElementById('btn').getBoundingClientRect();"
             " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()",
         )
-        eval_js(cdp, session_id, "window.__events = []; window.__btnClicks = 0;")
+    except Exception as exc:
+        err_status = classify_error_status(exc)
+        for feat in ("pointer_move_to", "pointer_remembers", "pointer_mouse_path", "pointer_drag", "pointer_scroll"):
+            results.append(make_result(feat, mode, err_status, f"setup failed: {exc}", error=str(exc)))
+        return results
 
-        move_res = cdp.call(
+    # 1. Input.moveTo with click (passing pointerX/pointerY starting from view centre)
+    move_succeeded = False
+    try:
+        eval_js(cdp, session_id, "window.__events = []; window.__btnClicks = 0;")
+        start_ptr = {"x": pointer_state["x"], "y": pointer_state["y"]}
+        move_res = call_with_pointer(
+            cdp,
+            session_id,
             "Input.moveTo",
             {
-                "x": rect["x"],
-                "y": rect["y"],
-                "pointerX": 30,
-                "pointerY": 30,
-                "end": {"action": "click"},
+                "x": btn_rect["x"],
+                "y": btn_rect["y"],
+                "end": {"action": "click", "button": "left", "clickCount": 1},
+                "modifiers": 0,
             },
-            session_id=session_id,
+            pointer_state,
             timeout=20.0,
         )
         time.sleep(0.2)
         move_events = eval_js(cdp, session_id, "window.__events") or []
         btn_clicks = eval_js(cdp, session_id, "window.__btnClicks") or 0
-
-        mm_events = [e for e in move_events if e.get("type") == "mousemove"]
-        click_types = [e.get("type") for e in move_events if e.get("type") in ("mousedown", "mouseup", "click")]
-        all_trusted = bool(move_events) and all(e.get("isTrusted") is True for e in move_events)
-        screen_differs = any(
-            (e.get("screenX") is not None and e.get("clientX") is not None and e["screenX"] != e["clientX"])
-            or (e.get("screenY") is not None and e.get("clientY") is not None and e["screenY"] != e["clientY"])
-            for e in move_events
+        dom = _summarize_mouse_events(move_events)
+        click_types = dom["click_order"]
+        order_ok = (
+            "mousedown" in click_types
+            and "mouseup" in click_types
+            and "click" in click_types
+            and click_types.index("mousedown") < click_types.index("mouseup") <= click_types.index("click")
         )
-        sample_coords = None
-        if mm_events:
-            last_mm = mm_events[-1]
-            sample_coords = {
-                "clientX": last_mm.get("clientX"),
-                "clientY": last_mm.get("clientY"),
-                "screenX": last_mm.get("screenX"),
-                "screenY": last_mm.get("screenY"),
-            }
+        move_ok = (
+            move_res.get("outcome") == "clicked"
+            and dom["mousemove_count"] >= 3
+            and order_ok
+            and dom["all_trusted"]
+            and btn_clicks >= 1
+        )
+        coords_ok = dom["screen_differs_from_client"] if mode == "headed" else True
+        ok = move_ok and coords_ok
+        move_succeeded = move_res.get("outcome") in ("clicked", "arrived")
+        summary = (
+            f"outcome={move_res.get('outcome')}, mm={dom['mousemove_count']}, clicks={btn_clicks}, "
+            f"trusted={dom['all_trusted']}, screen!=client={dom['screen_differs_from_client']}, "
+            f"end=({move_res.get('x')},{move_res.get('y')})"
+        )
+        results.append(
+            make_result(
+                "pointer_move_to",
+                mode,
+                "works" if ok else "fails",
+                summary,
+                evidence={
+                    "persona_pollingRateHz": persona.get("pollingRateHz"),
+                    "start_pointer": start_ptr,
+                    "response": move_res,
+                    "btn_clicks": btn_clicks,
+                    "order_ok": order_ok,
+                    **dom,
+                },
+                error=None if ok else (
+                    "screenX/Y matched clientX/Y in headed mode"
+                    if (move_ok and not coords_ok)
+                    else f"outcome={move_res.get('outcome')}, mm={dom['mousemove_count']}, order_ok={order_ok}, btn_clicks={btn_clicks}"
+                ),
+            )
+        )
+    except Exception as exc:
+        results.append(make_result("pointer_move_to", mode, classify_error_status(exc), str(exc), error=str(exc)))
 
-        # Raw batched mouse path
+    # 2. Browser remembers the pointer: call Input.moveTo WITHOUT pointerX/pointerY right after moveTo
+    try:
         eval_js(cdp, session_id, "window.__events = [];")
-        path_points = [
-            {"x": 100 + i * 20, "y": 80 + i * 8} for i in range(6)
-        ]
+        target_x = float(btn_rect["x"]) + 25.0
+        target_y = float(btn_rect["y"]) + 25.0
+        rem_res = cdp.call(
+            "Input.moveTo",
+            {"x": target_x, "y": target_y, "modifiers": 0},
+            session_id=session_id,
+            timeout=20.0,
+        )
+        if rem_res.get("x") is not None and rem_res.get("y") is not None:
+            pointer_state["x"] = float(rem_res["x"])
+            pointer_state["y"] = float(rem_res["y"])
+        time.sleep(0.15)
+        rem_events = eval_js(cdp, session_id, "window.__events") or []
+        dom = _summarize_mouse_events(rem_events)
+        ok = rem_res.get("outcome") == "arrived" and dom["all_trusted"]
+        summary = (
+            f"remembered=True, outcome={rem_res.get('outcome')}, mm={dom['mousemove_count']}, "
+            f"end=({rem_res.get('x')},{rem_res.get('y')}), prior_moveTo_ok={move_succeeded}"
+        )
+        results.append(
+            make_result(
+                "pointer_remembers",
+                mode,
+                "works" if ok else "fails",
+                summary,
+                evidence={
+                    "remembered": True,
+                    "prior_moveTo_succeeded": move_succeeded,
+                    "response": rem_res,
+                    **dom,
+                },
+                error=None if ok else f"outcome={rem_res.get('outcome')}, trusted={dom['all_trusted']}",
+            )
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        is_not_known = "where the pointer is is not known" in err_msg.lower()
+        results.append(
+            make_result(
+                "pointer_remembers",
+                mode,
+                classify_error_status(exc),
+                f"remembered=False ({'not known error' if is_not_known else err_msg})",
+                evidence={
+                    "remembered": False,
+                    "prior_moveTo_succeeded": move_succeeded,
+                    "is_not_known_error": is_not_known,
+                    "error_code": exc.code if isinstance(exc, CDPError) else None,
+                    "error_message": exc.message if isinstance(exc, CDPError) else err_msg,
+                },
+                error=err_msg,
+            )
+        )
+
+    # 3. Input.dispatchMousePath (low-level batched path; does not take pointerX/pointerY)
+    try:
+        eval_js(cdp, session_id, "window.__events = [];")
+        path_points = [{"x": 100 + i * 20, "y": 80 + i * 8} for i in range(6)]
         path_res = cdp.call(
             "Input.dispatchMousePath",
             {
@@ -505,11 +1054,35 @@ def test_pointer_input(cdp: CDPClient, session_id: str, mode: str, base_url: str
             session_id=session_id,
             timeout=15.0,
         )
+        pointer_state["x"] = float(path_points[-1]["x"])
+        pointer_state["y"] = float(path_points[-1]["y"])
         time.sleep(0.15)
         path_events = eval_js(cdp, session_id, "window.__events") or []
-        path_mm = sum(1 for e in path_events if e.get("type") == "mousemove")
+        dom = _summarize_mouse_events(path_events)
+        ok = dom["mousemove_count"] >= 3 and dom["all_trusted"] and "click" in dom["click_order"]
+        summary = (
+            f"mm={dom['mousemove_count']}, clicks={dom['click_order']}, trusted={dom['all_trusted']}, "
+            f"screen!=client={dom['screen_differs_from_client']}"
+        )
+        results.append(
+            make_result(
+                "pointer_mouse_path",
+                mode,
+                "works" if ok else "fails",
+                summary,
+                evidence={
+                    "path_points": len(path_points),
+                    "response": path_res,
+                    **dom,
+                },
+                error=None if ok else f"mm={dom['mousemove_count']}, clicks={dom['click_order']}, trusted={dom['all_trusted']}",
+            )
+        )
+    except Exception as exc:
+        results.append(make_result("pointer_mouse_path", mode, classify_error_status(exc), str(exc), error=str(exc)))
 
-        # Drag
+    # 4. Input.performDrag (with pointerX/pointerY carried forward)
+    try:
         drag_rects = eval_js(
             cdp,
             session_id,
@@ -519,132 +1092,252 @@ def test_pointer_input(cdp: CDPClient, session_id: str, mode: str, base_url: str
             " dx: d.left + d.width/2, dy: d.top + d.height/2 }; })()",
         )
         eval_js(cdp, session_id, "window.__events = []; window.__dropped = false;")
-        drag_res = cdp.call(
+        start_ptr = {"x": pointer_state["x"], "y": pointer_state["y"]}
+        drag_res = call_with_pointer(
+            cdp,
+            session_id,
             "Input.performDrag",
             {
                 "grabX": drag_rects["sx"],
                 "grabY": drag_rects["sy"],
                 "pointX": drag_rects["dx"],
                 "pointY": drag_rects["dy"],
+                "modifiers": 0,
                 "timeoutMs": 15000,
             },
-            session_id=session_id,
+            pointer_state,
             timeout=20.0,
         )
         time.sleep(0.15)
         drag_events = eval_js(cdp, session_id, "window.__events") or []
         dropped = bool(eval_js(cdp, session_id, "window.__dropped"))
-        drag_event_types = sorted({e.get("type") for e in drag_events})
+        drag_event_types = sorted({str(e.get("type")) for e in drag_events})
+        dom = _summarize_mouse_events(drag_events)
+        drag_ok = drag_res.get("outcome") in ("dropped", "released") and dom["all_trusted"]
+        summary = (
+            f"outcome={drag_res.get('outcome')}/{drag_res.get('kind')}, dropped={dropped}, "
+            f"mm={dom['mousemove_count']}, trusted={dom['all_trusted']}, events={drag_event_types}"
+        )
+        results.append(
+            make_result(
+                "pointer_drag",
+                mode,
+                "works" if drag_ok else "fails",
+                summary,
+                evidence={
+                    "start_pointer": start_ptr,
+                    "response": drag_res,
+                    "dropped": dropped,
+                    "drag_event_types": drag_event_types,
+                    **dom,
+                },
+                error=None if drag_ok else f"outcome={drag_res.get('outcome')}, reason={drag_res.get('reason')}, dropped={dropped}",
+            )
+        )
+    except Exception as exc:
+        results.append(make_result("pointer_drag", mode, classify_error_status(exc), str(exc), error=str(exc)))
 
-        # Scroll
+    # 5. Input.scrollBy (with pointerX/pointerY carried forward)
+    try:
         eval_js(cdp, session_id, "window.__events = []; window.scrollTo(0, 0);")
-        scroll_res = cdp.call(
+        start_ptr = {"x": pointer_state["x"], "y": pointer_state["y"]}
+        scroll_res = call_with_pointer(
+            cdp,
+            session_id,
             "Input.scrollBy",
             {"direction": "down", "amount": 400, "pace": "read", "timeoutMs": 15000},
-            session_id=session_id,
+            pointer_state,
             timeout=20.0,
         )
         time.sleep(0.2)
         scroll_events = eval_js(cdp, session_id, "window.__events") or []
         wheel_events = [e for e in scroll_events if e.get("type") == "wheel"]
         scroll_y = eval_js(cdp, session_id, "window.scrollY") or 0
-
-        order_ok = (
-            "mousedown" in click_types
-            and "mouseup" in click_types
-            and "click" in click_types
-            and click_types.index("mousedown") < click_types.index("mouseup") <= click_types.index("click")
-        )
-        move_ok = (
-            move_res.get("outcome") == "clicked"
-            and len(mm_events) >= 3
-            and order_ok
-            and all_trusted
-            and btn_clicks >= 1
-        )
-        scroll_ok = (
-            scroll_res.get("outcome") == "scrolled"
-            and len(wheel_events) > 0
-            and all(e.get("isTrusted") is True for e in wheel_events)
-            and scroll_y > 0
-        )
-        drag_ok = drag_res.get("outcome") in ("dropped", "released")
-
-        # In headed mode, screenX/screenY should differ from clientX/clientY.
-        coords_note = f"screen!=client:{screen_differs}"
-        ok = move_ok and scroll_ok and drag_ok and (screen_differs if mode == "headed" else True)
-        status = "works" if ok else "fails"
+        wheels_trusted = bool(wheel_events) and all(e.get("isTrusted") is True for e in wheel_events)
+        scroll_ok = scroll_res.get("outcome") == "scrolled" and len(wheel_events) > 0 and wheels_trusted and scroll_y > 0
         summary = (
-            f"moveTo={move_res.get('outcome')} ({len(mm_events)} mousemoves, trusted={all_trusted}, {coords_note}); "
-            f"drag={drag_res.get('outcome')}/{drag_res.get('kind')} (dropped={dropped}); "
-            f"scroll={scroll_res.get('outcome')} ({len(wheel_events)} wheels, scrollY={scroll_y})"
+            f"outcome={scroll_res.get('outcome')}, notches={scroll_res.get('notches')}, "
+            f"wheels={len(wheel_events)}, trusted={wheels_trusted}, scrollY={scroll_y}"
         )
-        return make_result(
-            "pointer_input",
-            mode,
-            status,
-            summary,
-            evidence={
-                "persona_pollingRateHz": persona.get("pollingRateHz"),
-                "moveTo": move_res,
-                "move_mousemoves": len(mm_events),
-                "click_order": click_types,
-                "all_trusted": all_trusted,
-                "btn_clicks": btn_clicks,
-                "screen_differs_from_client": screen_differs,
-                "sample_coords": sample_coords,
-                "dispatchMousePath_mousemoves": path_mm,
-                "dispatchMousePath_outcome": (path_res.get("actionOutcome") or {}).get("handled"),
-                "performDrag": drag_res,
-                "dropped": dropped,
-                "drag_event_types": drag_event_types,
-                "scrollBy": scroll_res,
-                "wheel_events": len(wheel_events),
-                "scrollY": scroll_y,
-            },
-            error=None if ok else (
-                "screenX/Y matched clientX/Y in headed mode"
-                if (move_ok and scroll_ok and drag_ok and mode == "headed" and not screen_differs)
-                else f"move_ok={move_ok}, drag_ok={drag_ok}, scroll_ok={scroll_ok}"
-            ),
+        results.append(
+            make_result(
+                "pointer_scroll",
+                mode,
+                "works" if scroll_ok else "fails",
+                summary,
+                evidence={
+                    "start_pointer": start_ptr,
+                    "response": scroll_res,
+                    "wheel_events": len(wheel_events),
+                    "all_trusted": wheels_trusted,
+                    "scrollY": scroll_y,
+                    "sample_wheel": wheel_events[0] if wheel_events else None,
+                },
+                error=None if scroll_ok else f"outcome={scroll_res.get('outcome')}, wheels={len(wheel_events)}, scrollY={scroll_y}",
+            )
         )
     except Exception as exc:
-        return make_result("pointer_input", mode, classify_error_status(exc), str(exc), error=str(exc))
+        results.append(make_result("pointer_scroll", mode, classify_error_status(exc), str(exc), error=str(exc)))
+
+    return results
+
+
+def _first_three_keys_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Returns all key/input DOM events with timestamps covering the first three keyups."""
+    if not events:
+        return []
+    t0 = events[0].get("t") or 0.0
+    out: list[dict[str, Any]] = []
+    keyups_seen = 0
+    for ev in events:
+        t = ev.get("t")
+        out.append({
+            "type": ev.get("type"),
+            "key": ev.get("key"),
+            "code": ev.get("code"),
+            "shiftKey": ev.get("shiftKey"),
+            "isTrusted": ev.get("isTrusted"),
+            "targetId": ev.get("targetId"),
+            "t_ms": round(float(t), 2) if t is not None else None,
+            "dt_ms": round(float(t) - float(t0), 2) if t is not None else None,
+        })
+        if ev.get("type") == "keyup":
+            keyups_seen += 1
+            if keyups_seen >= 3:
+                break
+        if len(out) >= 18:
+            break
+    return out
 
 
 def test_typing(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dict[str, Any]:
     try:
         navigate_and_wait(cdp, session_id, f"{base_url}/typing", timeout=20.0)
-        eval_js(cdp, session_id, "document.getElementById('type-input').focus(); window.__keyEvents = [];")
-        focused = cdp.call("Input.readFocusedField", {}, session_id=session_id, timeout=10.0)
+        pointer_state: dict[str, float | None] = {"x": None, "y": None}
+        centre = get_view_centre(cdp, session_id)
+        pointer_state["x"] = centre["x"]
+        pointer_state["y"] = centre["y"]
 
         target_text = "Hello Mac 123"
-        t0 = time.monotonic()
-        res = cdp.call(
-            "Input.dispatchKeystrokes",
-            {
+        runs: list[dict[str, Any]] = []
+
+        for run_idx, input_id in enumerate(("type-input-1", "type-input-2"), start=1):
+            rect = eval_js(
+                cdp,
+                session_id,
+                f"(() => {{ const r = document.getElementById({json.dumps(input_id)}).getBoundingClientRect();"
+                " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()",
+            )
+            click_res = call_with_pointer(
+                cdp,
+                session_id,
+                "Input.moveTo",
+                {
+                    "x": rect["x"],
+                    "y": rect["y"],
+                    "end": {"action": "click", "button": "left", "clickCount": 1},
+                    "modifiers": 0,
+                },
+                pointer_state,
+                timeout=20.0,
+            )
+            focused = cdp.call("Input.readFocusedField", {}, session_id=session_id, timeout=10.0)
+            field = (focused.get("field") or {}) if isinstance(focused, dict) else {}
+            expect_field: dict[str, Any] | None = None
+            if field.get("kind") != "none" and field.get("backendNodeId") is not None and field.get("frameId"):
+                expect_field = {
+                    "backendNodeId": field["backendNodeId"],
+                    "frameId": field["frameId"],
+                }
+
+            eval_js(cdp, session_id, "window.__keyEvents = [];")
+            ks_params: dict[str, Any] = {
                 "text": target_text,
+                "keystrokeDelayMin": 60,
+                "keystrokeDelayMax": 260,
                 "speedMultiplier": 1.5,
+                "thinkingPauseProbability": 0.02,
+                "thinkingPauseMin": 300,
+                "thinkingPauseMax": 800,
+                "typoProbability": 0,
+                "typosAllowed": False,
                 "readBack": True,
                 "timeline": True,
-            },
-            session_id=session_id,
-            timeout=25.0,
-        )
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
+            }
+            if expect_field is not None:
+                ks_params["stopWhenFocusLeaves"] = True
+                ks_params["expectField"] = expect_field
 
-        val = eval_js(cdp, session_id, "document.getElementById('type-input').value")
-        events = eval_js(cdp, session_id, "window.__keyEvents") or []
-        downs = [e for e in events if e.get("type") == "keydown"]
-        ups = [e for e in events if e.get("type") == "keyup"]
-        codes = [e.get("code") for e in downs if e.get("code")]
-        all_trusted = bool(downs) and all(e.get("isTrusted") is True for e in downs + ups)
-        deltas = [downs[i + 1]["t"] - downs[i]["t"] for i in range(len(downs) - 1)]
-        nonzero_deltas = sum(1 for d in deltas if d > 0.5)
-        avg_delta = round(sum(deltas) / len(deltas), 1) if deltas else 0.0
+            t0 = time.monotonic()
+            res = cdp.call("Input.dispatchKeystrokes", ks_params, session_id=session_id, timeout=25.0)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+            val = eval_js(cdp, session_id, f"document.getElementById({json.dumps(input_id)}).value")
+            events = eval_js(cdp, session_id, "window.__keyEvents") or []
+            downs = [e for e in events if e.get("type") == "keydown"]
+            ups = [e for e in events if e.get("type") == "keyup"]
+            codes = [e.get("code") for e in downs if e.get("code")]
+            all_trusted = bool(downs) and all(e.get("isTrusted") is True for e in downs + ups)
+            deltas = [downs[i + 1]["t"] - downs[i]["t"] for i in range(len(downs) - 1)]
+            nonzero_deltas = sum(1 for d in deltas if d > 0.5)
+            avg_delta = round(sum(deltas) / len(deltas), 1) if deltas else 0.0
+
+            run_ok = (
+                click_res.get("outcome") == "clicked"
+                and expect_field is not None
+                and val == target_text
+                and len(downs) >= len(target_text)
+                and len(ups) >= len(target_text)
+                and all_trusted
+                and nonzero_deltas > 0
+                and "KeyH" in codes
+                and "Digit1" in codes
+            )
+            runs.append({
+                "run": run_idx,
+                "input_id": input_id,
+                "ok": run_ok,
+                "click_outcome": click_res.get("outcome"),
+                "readFocusedField": focused,
+                "expectField": expect_field,
+                "dispatchKeystrokes_durationMs": res.get("durationMs"),
+                "stopped": res.get("stopped"),
+                "fieldBefore": res.get("fieldBefore"),
+                "fieldAfter": res.get("fieldAfter"),
+                "value": val,
+                "match": val == target_text,
+                "keydown_count": len(downs),
+                "keyup_count": len(ups),
+                "sample_codes": codes[:10],
+                "all_trusted": all_trusted,
+                "avg_keydown_delta_ms": avg_delta,
+                "nonzero_deltas": nonzero_deltas,
+                "elapsed_ms": elapsed_ms,
+                "first_three_keys_events": _first_three_keys_events(events),
+                "timeline_first_events": (res.get("timeline") or [])[:10],
+            })
 
         # Also exercise Input.dispatchKeyChord (Shift+a -> 'A')
-        eval_js(cdp, session_id, "document.getElementById('chord-input').focus(); window.__keyEvents = [];")
+        chord_rect = eval_js(
+            cdp,
+            session_id,
+            "(() => { const r = document.getElementById('chord-input').getBoundingClientRect();"
+            " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()",
+        )
+        call_with_pointer(
+            cdp,
+            session_id,
+            "Input.moveTo",
+            {
+                "x": chord_rect["x"],
+                "y": chord_rect["y"],
+                "end": {"action": "click", "button": "left", "clickCount": 1},
+                "modifiers": 0,
+            },
+            pointer_state,
+            timeout=20.0,
+        )
+        eval_js(cdp, session_id, "window.__keyEvents = [];")
         chord_res = cdp.call(
             "Input.dispatchKeyChord",
             {"modifiers": 8, "key": "a"},
@@ -653,18 +1346,12 @@ def test_typing(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> di
         )
         chord_val = eval_js(cdp, session_id, "document.getElementById('chord-input').value")
 
-        ok = (
-            val == target_text
-            and len(downs) >= len(target_text)
-            and len(ups) >= len(target_text)
-            and all_trusted
-            and nonzero_deltas > 0
-            and "KeyH" in codes
-            and "Digit1" in codes
-        )
+        ok = all(r["ok"] for r in runs)
+        r1, r2 = runs[0], runs[1]
         summary = (
-            f"value={val!r} (match={val == target_text}), {len(downs)} down/{len(ups)} up, "
-            f"avgDelta={avg_delta}ms, elapsed={elapsed_ms}ms, chord={chord_val!r}"
+            f"run1={r1['value']!r} ({r1['keydown_count']}d/{r1['keyup_count']}u, ok={r1['ok']}); "
+            f"run2={r2['value']!r} ({r2['keydown_count']}d/{r2['keyup_count']}u, ok={r2['ok']}); "
+            f"chord={chord_val!r}"
         )
         return make_result(
             "typing",
@@ -672,21 +1359,15 @@ def test_typing(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> di
             "works" if ok else "fails",
             summary,
             evidence={
-                "readFocusedField": focused,
-                "dispatchKeystrokes_durationMs": res.get("durationMs"),
-                "fieldAfter": res.get("fieldAfter"),
-                "value": val,
-                "keydown_count": len(downs),
-                "keyup_count": len(ups),
-                "sample_codes": codes[:10],
-                "all_trusted": all_trusted,
-                "avg_keydown_delta_ms": avg_delta,
-                "nonzero_deltas": nonzero_deltas,
-                "elapsed_ms": elapsed_ms,
+                "runs": runs,
                 "chord_value": chord_val,
                 "chord_outcome": (chord_res.get("actionOutcome") or {}).get("handled"),
             },
-            error=None if ok else f"value={val!r}, downs={len(downs)}, nonzero_deltas={nonzero_deltas}",
+            error=None if ok else "; ".join(
+                f"run{r['run']}: value={r['value']!r} downs={r['keydown_count']} ups={r['keyup_count']}"
+                for r in runs
+                if not r["ok"]
+            ),
         )
     except Exception as exc:
         return make_result("typing", mode, classify_error_status(exc), str(exc), error=str(exc))
@@ -742,6 +1423,90 @@ def test_paste(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dic
         )
     except Exception as exc:
         return make_result("paste", mode, classify_error_status(exc), str(exc), error=str(exc))
+
+
+def test_paste_cmd_v(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dict[str, Any]:
+    """Sets the private clipboard via writeClipboard and sends Cmd+V via dispatchKeyChord (modifiers=4, key='v')."""
+    try:
+        navigate_and_wait(cdp, session_id, f"{base_url}/typing", timeout=20.0)
+        pointer_state: dict[str, float | None] = {"x": None, "y": None}
+        centre = get_view_centre(cdp, session_id)
+        pointer_state["x"] = centre["x"]
+        pointer_state["y"] = centre["y"]
+        rect = eval_js(
+            cdp,
+            session_id,
+            "(() => { const r = document.getElementById('paste-chord-input').getBoundingClientRect();"
+            " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()",
+        )
+        call_with_pointer(
+            cdp,
+            session_id,
+            "Input.moveTo",
+            {
+                "x": rect["x"],
+                "y": rect["y"],
+                "end": {"action": "click", "button": "left", "clickCount": 1},
+                "modifiers": 0,
+            },
+            pointer_state,
+            timeout=20.0,
+        )
+        focused = cdp.call("Input.readFocusedField", {}, session_id=session_id, timeout=10.0)
+        eval_js(cdp, session_id, "window.__keyEvents = [];")
+
+        payload = "Pasted via Cmd+V on macOS!"
+        write_res = cdp.call("Input.writeClipboard", {"text": payload}, session_id=session_id, timeout=10.0)
+        # Input.pdl dispatchKeyChord: Alt=1, Ctrl=2, Meta/Command=4, Shift=8.
+        chord_res = cdp.call(
+            "Input.dispatchKeyChord",
+            {"modifiers": 4, "key": "v"},
+            session_id=session_id,
+            timeout=15.0,
+        )
+        time.sleep(0.15)
+        val = eval_js(cdp, session_id, "document.getElementById('paste-chord-input').value")
+        events = eval_js(cdp, session_id, "window.__keyEvents") or []
+        paste_evs = [e for e in events if e.get("type") == "paste"]
+        key_downs = [
+            {
+                "key": e.get("key"),
+                "code": e.get("code"),
+                "ctrlKey": e.get("ctrlKey"),
+                "metaKey": e.get("metaKey"),
+            }
+            for e in events
+            if e.get("type") == "keydown"
+        ]
+        saw_ctrl = any(k.get("ctrlKey") for k in key_downs)
+        saw_meta = any(k.get("metaKey") for k in key_downs)
+        field_after = cdp.call("Input.readFocusedField", {}, session_id=session_id, timeout=10.0)
+        ok = val == payload and bool(paste_evs) and all(e.get("isTrusted") for e in paste_evs)
+        summary = (
+            f"arrived={val == payload} (value={val!r}), pasteEvents={len(paste_evs)}, "
+            f"ctrlKey={saw_ctrl}, metaKey={saw_meta}"
+        )
+        return make_result(
+            "paste_cmd_v",
+            mode,
+            "works" if ok else "fails",
+            summary,
+            evidence={
+                "expected": payload,
+                "value": val,
+                "writeClipboard": write_res,
+                "dispatchKeyChord": chord_res,
+                "readFocusedField_before": focused,
+                "readFocusedField_after": field_after,
+                "paste_events": len(paste_evs),
+                "keydowns": key_downs,
+                "saw_ctrlKey": saw_ctrl,
+                "saw_metaKey": saw_meta,
+            },
+            error=None if ok else f"Text did not arrive via writeClipboard + Cmd+V (ctrlKey={saw_ctrl}, metaKey={saw_meta})",
+        )
+    except Exception as exc:
+        return make_result("paste_cmd_v", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
 def test_agent_snapshot(
@@ -957,52 +1722,32 @@ def test_video_recording(
 
         result_obj = stop_res.get("result") or {}
         file_size = mp4_path.stat().st_size if mp4_path.is_file() else 0
-        ftyp_ok = False
-        if file_size >= 12:
-            head = mp4_path.read_bytes()[:16]
-            ftyp_ok = head[4:8] == b"ftyp"
-
-        ffprobe_info: dict[str, Any] = {"available": False}
-        ffprobe_bin = shutil.which("ffprobe")
-        if ffprobe_bin and mp4_path.is_file():
-            rc, out = run_cmd(
-                [
-                    ffprobe_bin,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration,size:stream=codec_type,codec_name,width,height,nb_frames",
-                    "-of",
-                    "json",
-                    str(mp4_path),
-                ],
-                timeout=20.0,
-            )
-            ffprobe_info = {"available": True, "returncode": rc}
-            if rc == 0:
-                try:
-                    ffprobe_info["data"] = json.loads(out)
-                except Exception:
-                    ffprobe_info["raw"] = out
-            else:
-                ffprobe_info["output"] = out
+        mp4_info = parse_mp4_boxes(mp4_path)
+        ftyp_ok = bool(mp4_info.get("ftyp_ok"))
 
         encoder = result_obj.get("encoder") or start_res.get("encoder")
         audio = result_obj.get("audio") or start_res.get("audio")
         frames = result_obj.get("frames", 0)
         duration_ms = result_obj.get("durationMs", 0)
-        playable = file_size > 4096 and ftyp_ok and (
-            not ffprobe_info.get("available") or ffprobe_info.get("returncode") == 0
-        )
-        ffprobe_label = (
-            ("ok" if ffprobe_info.get("returncode") == 0 else f"rc{ffprobe_info.get('returncode')}")
-            if ffprobe_info.get("available")
-            else "absent"
+        mp4_tracks = mp4_info.get("track_count") or 0
+        mp4_vcodec = mp4_info.get("video_codec")
+        mp4_acodec = mp4_info.get("audio_codec")
+        mp4_w = mp4_info.get("width")
+        mp4_h = mp4_info.get("height")
+        mp4_dur = mp4_info.get("duration_sec")
+
+        playable = (
+            file_size > 4096
+            and ftyp_ok
+            and mp4_tracks >= 1
+            and bool(mp4_vcodec)
+            and bool(mp4_w)
+            and bool(mp4_h)
         )
         ok = playable and result_obj.get("reason") == "stopped"
         summary = (
             f"encoder={encoder}, audio={audio}, {file_size}B, frames={frames}, "
-            f"durationMs={duration_ms}, ftyp={ftyp_ok}, ffprobe={ffprobe_label}"
+            f"mp4: tracks={mp4_tracks} video={mp4_vcodec} {mp4_w}x{mp4_h} audio={mp4_acodec} dur={mp4_dur}s"
         )
         return make_result(
             "video_recording",
@@ -1017,9 +1762,9 @@ def test_video_recording(
                 "file": mp4_path.name if mp4_path.is_file() else None,
                 "file_bytes": file_size,
                 "ftyp_magic_ok": ftyp_ok,
-                "ffprobe": ffprobe_info,
+                "mp4_boxes": mp4_info,
             },
-            error=None if ok else (result_obj.get("error") or f"playable={playable}, reason={result_obj.get('reason')}"),
+            error=None if ok else (result_obj.get("error") or f"playable={playable}, reason={result_obj.get('reason')}, mp4={mp4_info}"),
         )
     except Exception as exc:
         if vid_id:
@@ -1225,6 +1970,62 @@ def test_headless_identity(cdp: CDPClient, session_id: str, base_url: str) -> di
         return make_result("headless_identity", "headless", classify_error_status(exc), str(exc), error=str(exc))
 
 
+SPEECH_VOICES_JS = r"""
+(async () => {
+  if (!window.speechSynthesis) {
+    return { href: location.href, supported: false, count: 0, voices: [], waitedMs: 0, viaVoicesChanged: false };
+  }
+  const t0 = performance.now();
+  const mapVoices = (list) => (list || []).map(v => ({
+    name: v.name,
+    lang: v.lang,
+    localService: !!v.localService,
+    default: !!v.default,
+  }));
+  const initial = speechSynthesis.getVoices();
+  if (initial && initial.length > 0) {
+    return {
+      href: location.href,
+      supported: true,
+      count: initial.length,
+      voices: mapVoices(initial),
+      waitedMs: Math.round(performance.now() - t0),
+      viaVoicesChanged: false,
+    };
+  }
+  return await new Promise((resolve) => {
+    let done = false;
+    const finish = (viaEvent) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      speechSynthesis.removeEventListener('voiceschanged', onChanged);
+      const list = speechSynthesis.getVoices() || [];
+      resolve({
+        href: location.href,
+        supported: true,
+        count: list.length,
+        voices: mapVoices(list),
+        waitedMs: Math.round(performance.now() - t0),
+        viaVoicesChanged: viaEvent,
+      });
+    };
+    const onChanged = () => {
+      const list = speechSynthesis.getVoices() || [];
+      if (list.length > 0) finish(true);
+    };
+    speechSynthesis.addEventListener('voiceschanged', onChanged);
+    const poll = setInterval(() => {
+      const list = speechSynthesis.getVoices() || [];
+      if (list.length > 0) finish(false);
+    }, 250);
+    const timer = setTimeout(() => finish(false), 5000);
+  });
+})()
+"""
+
+
 IDENTITY_JS = r"""
 (async () => {
   const uaData = navigator.userAgentData ? {
@@ -1239,15 +2040,26 @@ IDENTITY_JS = r"""
 
   const getVoices = () => new Promise((resolve) => {
     if (!window.speechSynthesis) { resolve([]); return; }
+    const mapV = (list) => (list || []).map(v => ({ name: v.name, lang: v.lang, local: !!v.localService }));
     const now = speechSynthesis.getVoices();
-    if (now && now.length > 0) { resolve(now.map(v => ({ name: v.name, lang: v.lang, local: v.localService }))); return; }
-    const timer = setTimeout(() => {
-      resolve((speechSynthesis.getVoices() || []).map(v => ({ name: v.name, lang: v.lang, local: v.localService })));
-    }, 1500);
-    speechSynthesis.onvoiceschanged = () => {
+    if (now && now.length > 0) { resolve(mapV(now)); return; }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
-      resolve((speechSynthesis.getVoices() || []).map(v => ({ name: v.name, lang: v.lang, local: v.localService })));
+      clearInterval(poll);
+      speechSynthesis.removeEventListener('voiceschanged', onChanged);
+      resolve(mapV(speechSynthesis.getVoices()));
     };
+    const onChanged = () => {
+      if ((speechSynthesis.getVoices() || []).length > 0) finish();
+    };
+    speechSynthesis.addEventListener('voiceschanged', onChanged);
+    const poll = setInterval(() => {
+      if ((speechSynthesis.getVoices() || []).length > 0) finish();
+    }, 250);
+    const timer = setTimeout(finish, 5000);
   });
   const voices = await getVoices();
 
@@ -1284,6 +2096,7 @@ IDENTITY_JS = r"""
     platform: navigator.platform,
     webdriver: navigator.webdriver,
     voiceCount: voices.length,
+    voices: voices.slice(0, 20),
     voiceNames: voices.slice(0, 12).map(v => v.name),
     pluginsLength: plugins.length,
     plugins,
@@ -1292,6 +2105,103 @@ IDENTITY_JS = r"""
   };
 })()
 """
+
+
+def test_speech_voices(
+    cdp: CDPClient,
+    session_id: str,
+    mode: str,
+    base_url: str,
+    *,
+    skip_external_https: bool = False,
+) -> dict[str, Any]:
+    """Waits up to 5s for voiceschanged on both a local page and https://example.com."""
+    try:
+        navigate_and_wait(cdp, session_id, f"{base_url}/extras", timeout=20.0)
+        local_res = eval_js(cdp, session_id, SPEECH_VOICES_JS, await_promise=True, timeout=15.0) or {}
+
+        https_res: dict[str, Any] | None = None
+        if not skip_external_https:
+            navigate_and_wait(cdp, session_id, "https://example.com", timeout=25.0)
+            https_res = eval_js(cdp, session_id, SPEECH_VOICES_JS, await_promise=True, timeout=15.0) or {}
+
+        local_count = int(local_res.get("count") or 0)
+        https_count = int(https_res.get("count") or 0) if https_res is not None else None
+
+        def _fmt_sample(res: dict[str, Any] | None) -> str:
+            if not res:
+                return "skipped"
+            vs = res.get("voices") or []
+            sample = ", ".join(f"{v.get('name')} ({v.get('lang')})" for v in vs[:4])
+            return f"{res.get('count', 0)} (waited={res.get('waitedMs')}ms, event={res.get('viaVoicesChanged')}" + (
+                f", sample=[{sample}]" if sample else ""
+            ) + ")"
+
+        ok = local_count > 0 and (skip_external_https or (https_count is not None and https_count > 0))
+        summary = f"local={_fmt_sample(local_res)}; https={_fmt_sample(https_res)}"
+        return make_result(
+            "speech_voices",
+            mode,
+            "works" if ok else "fails",
+            summary,
+            evidence={
+                "local": local_res,
+                "https": https_res,
+            },
+            error=None if ok else f"Expected >0 voices after 5s voiceschanged wait (local={local_count}, https={https_count})",
+        )
+    except Exception as exc:
+        return make_result("speech_voices", mode, classify_error_status(exc), str(exc), error=str(exc))
+
+
+def test_version_numbers(
+    cdp: CDPClient,
+    session_id: str,
+    mode: str,
+    base_url: str,
+    browser_version: str | None,
+    plist_version: str | None,
+    *,
+    skip_external_https: bool = False,
+) -> dict[str, Any]:
+    """Records uaFullVersion, fullVersionList, /json/version Browser, and CFBundleShortVersionString."""
+    try:
+        url = f"{base_url}/extras" if skip_external_https else "https://example.com"
+        navigate_and_wait(cdp, session_id, url, timeout=25.0)
+        he = eval_js(
+            cdp,
+            session_id,
+            """(async () => {
+              if (!navigator.userAgentData) return null;
+              return await navigator.userAgentData.getHighEntropyValues(['uaFullVersion', 'fullVersionList']);
+            })()""",
+            await_promise=True,
+            timeout=15.0,
+        ) or {}
+        ua_full = he.get("uaFullVersion")
+        fvl = he.get("fullVersionList") or []
+        fvl_str = ", ".join(f"{item.get('brand')}:{item.get('version')}" for item in fvl)
+        ok = bool(ua_full) and bool(fvl) and bool(browser_version)
+        summary = (
+            f"uaFullVersion={ua_full}, Browser={browser_version}, "
+            f"CFBundleShortVersionString={plist_version}, fullVersionList=[{fvl_str}]"
+        )
+        return make_result(
+            "version_numbers",
+            mode,
+            "works" if ok else "fails",
+            summary,
+            evidence={
+                "url": url,
+                "uaFullVersion": ua_full,
+                "fullVersionList": fvl,
+                "json_version_browser": browser_version,
+                "cf_bundle_short_version_string": plist_version,
+            },
+            error=None if ok else f"Missing version fields (uaFullVersion={ua_full!r}, Browser={browser_version!r})",
+        )
+    except Exception as exc:
+        return make_result("version_numbers", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
 def test_identity_https(cdp: CDPClient, session_id: str, mode: str) -> dict[str, Any]:
@@ -1555,13 +2465,32 @@ def run_cursor_overlay_check(
         page_after = output_dir / "cursor-overlay-page-after.png"
         desk_before = output_dir / "cursor-overlay-desktop-before.png"
         desk_after = output_dir / "cursor-overlay-desktop-after.png"
+        crop_before = output_dir / "cursor-overlay-crop-before.png"
+        crop_after = output_dir / "cursor-overlay-crop-after.png"
+
+        geo = eval_js(
+            cdp,
+            session_id,
+            """(() => ({
+              screenX: window.screenX,
+              screenY: window.screenY,
+              outerWidth: window.outerWidth,
+              outerHeight: window.outerHeight,
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
+              screenWidth: screen.width,
+              screenHeight: screen.height,
+              devicePixelRatio: window.devicePixelRatio,
+            }))()""",
+        ) or {}
 
         capture_cdp_screenshot(cdp, session_id, page_before)
         run_cmd(["screencapture", "-x", str(desk_before)], timeout=15.0)
 
+        centre = get_view_centre(cdp, session_id)
         move_res = cdp.call(
             "Input.moveTo",
-            {"x": 320, "y": 240, "pointerX": 60, "pointerY": 60},
+            {"x": 320, "y": 240, "pointerX": centre["x"], "pointerY": centre["y"]},
             session_id=session_id,
             timeout=15.0,
         )
@@ -1574,21 +2503,77 @@ def run_cursor_overlay_check(
         p_after_sha = hashlib.sha256(page_after.read_bytes()).hexdigest()
         d_before_sha = hashlib.sha256(desk_before.read_bytes()).hexdigest() if desk_before.is_file() else None
         d_after_sha = hashlib.sha256(desk_after.read_bytes()).hexdigest() if desk_after.is_file() else None
-
         page_changed = p_before_sha != p_after_sha
-        desk_changed = (d_before_sha is not None and d_after_sha is not None and d_before_sha != d_after_sha)
-        overlay_drawn = page_changed or desk_changed
+        desk_changed = d_before_sha is not None and d_after_sha is not None and d_before_sha != d_after_sha
+
+        toolbar_height = max(0.0, float(geo.get("outerHeight") or 0) - float(geo.get("innerHeight") or 0))
+        target_x = float(move_res.get("x") if move_res.get("x") is not None else 320)
+        target_y = float(move_res.get("y") if move_res.get("y") is not None else 240)
+        screen_pt_x = float(geo.get("screenX") or 0) + target_x
+        screen_pt_y = float(geo.get("screenY") or 0) + toolbar_height + target_y
+
+        crop_box: dict[str, Any] = {}
+        crop_before_info: dict[str, Any] = {"ok": False}
+        crop_after_info: dict[str, Any] = {"ok": False}
+        crop_compare: dict[str, Any] = {"ok": False, "changed": False}
+
+        dims = read_png_dimensions(desk_before) if desk_before.is_file() else None
+        if dims and desk_after.is_file():
+            img_w, img_h = dims
+            sw = float(geo.get("screenWidth") or 0)
+            sh = float(geo.get("screenHeight") or 0)
+            dpr = float(geo.get("devicePixelRatio") or 1.0)
+            scale_x = (img_w / sw) if sw > 0 else dpr
+            scale_y = (img_h / sh) if sh > 0 else dpr
+            center_px_x = round(screen_pt_x * scale_x)
+            center_px_y = round(screen_pt_y * scale_y)
+            crop_size = 120
+            crop_w = min(crop_size, img_w)
+            crop_h = min(crop_size, img_h)
+            crop_x = max(0, min(img_w - crop_w, center_px_x - crop_w // 2))
+            crop_y = max(0, min(img_h - crop_h, center_px_y - crop_h // 2))
+            crop_box = {
+                "desktop_dimensions": [img_w, img_h],
+                "toolbar_height": toolbar_height,
+                "screen_point": [screen_pt_x, screen_pt_y],
+                "scale": [round(scale_x, 3), round(scale_y, 3)],
+                "center_px": [center_px_x, center_px_y],
+                "x": crop_x,
+                "y": crop_y,
+                "width": crop_w,
+                "height": crop_h,
+            }
+            crop_before_info = crop_png_image(desk_before, crop_before, crop_x, crop_y, crop_w, crop_h)
+            crop_after_info = crop_png_image(desk_after, crop_after, crop_x, crop_y, crop_w, crop_h)
+            if crop_before_info.get("ok") and crop_after_info.get("ok"):
+                crop_compare = compare_png_files(crop_before, crop_after)
+
+        crop_changed = bool(crop_compare.get("ok") and crop_compare.get("changed"))
+        verdict = "a cursor shape is drawn" if crop_changed else "nothing drawn at the pointer"
+        diff_note = (
+            f"diff={crop_compare.get('diff_pixels')}/{crop_compare.get('total_pixels')}px"
+            if crop_compare.get("method") == "pixels"
+            else f"method={crop_compare.get('method')}"
+        )
         summary = (
-            f"moveTo={move_res.get('outcome')}, pageChanged={page_changed}, desktopChanged={desk_changed} "
-            f"(before/after screenshots saved)"
+            f"{verdict} ({diff_note}, moveTo={move_res.get('outcome')}, "
+            f"pageChanged={page_changed}, desktopChanged={desk_changed})"
         )
         return make_result(
             "cursor_overlay",
             "headed",
-            "works" if overlay_drawn else "fails",
+            "works" if crop_changed else "fails",
             summary,
             evidence={
+                "verdict": verdict,
                 "moveTo": move_res,
+                "geometry": geo,
+                "crop_box": crop_box,
+                "crop_before": crop_before.name if crop_before.is_file() else None,
+                "crop_after": crop_after.name if crop_after.is_file() else None,
+                "crop_before_info": crop_before_info,
+                "crop_after_info": crop_after_info,
+                "crop_compare": crop_compare,
                 "page_before": page_before.name,
                 "page_after": page_after.name,
                 "desktop_before": desk_before.name if desk_before.is_file() else None,
@@ -1596,7 +2581,7 @@ def run_cursor_overlay_check(
                 "page_changed": page_changed,
                 "desktop_changed": desk_changed,
             },
-            error=None if overlay_drawn else "No visible cursor overlay change detected between before/after screenshots",
+            error=None if crop_changed else verdict,
         )
     except Exception as exc:
         return make_result("cursor_overlay", "headed", classify_error_status(exc), str(exc), error=str(exc))
@@ -1623,12 +2608,14 @@ def run_mode_suite(
     browser_pid: int | None = None,
     profile_dir: Path | None = None,
     plist_version: str | None = None,
+    browser_version: str | None = None,
     skip_external_https: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    results.append(test_pointer_input(cdp, session_id, mode, base_url))
+    results.extend(test_pointer_input(cdp, session_id, mode, base_url))
     results.append(test_typing(cdp, session_id, mode, base_url))
     results.append(test_paste(cdp, session_id, mode, base_url))
+    results.append(test_paste_cmd_v(cdp, session_id, mode, base_url))
     results.append(test_agent_snapshot(cdp, session_id, mode, base_url, output_dir))
     results.append(test_recording(cdp, session_id, mode, base_url, work_dir))
     results.append(test_video_recording(cdp, target_id, session_id, mode, base_url, output_dir))
@@ -1638,6 +2625,18 @@ def run_mode_suite(
         results.append(test_headless_identity(cdp, session_id, base_url))
     if not skip_external_https:
         results.append(test_identity_https(cdp, session_id, mode))
+    results.append(test_speech_voices(cdp, session_id, mode, base_url, skip_external_https=skip_external_https))
+    results.append(
+        test_version_numbers(
+            cdp,
+            session_id,
+            mode,
+            base_url,
+            browser_version,
+            plist_version,
+            skip_external_https=skip_external_https,
+        )
+    )
     results.append(test_private_clipboard(cdp, session_id, mode))
     results.append(test_permission_dismissal(cdp, session_id, mode, base_url))
     results.append(test_dialog_handling(cdp, session_id, mode, base_url))
@@ -1711,6 +2710,7 @@ def launch_and_run_mode(
             browser_pid=proc.pid,
             profile_dir=profile_dir,
             plist_version=plist_version,
+            browser_version=version_info.get("Browser"),
         )
         return True, launch_info, results
     except Exception as exc:
@@ -1761,6 +2761,30 @@ def render_features_markdown(report: dict[str, Any]) -> str:
         if len(ev) > 180:
             ev = ev[:177] + "..."
         lines.append(f"| `{r.get('feature')}` | {r.get('mode')} | **{r.get('status')}** | {ev} |")
+
+    # One section per feature with its full evidence (grouped in order of first appearance).
+    feature_order: list[str] = []
+    by_feature: dict[str, list[dict[str, Any]]] = {}
+    for r in results:
+        feat = str(r.get("feature") or "unknown")
+        if feat not in by_feature:
+            feature_order.append(feat)
+            by_feature[feat] = []
+        by_feature[feat].append(r)
+
+    if feature_order:
+        lines.extend(["", "## Feature Evidence"])
+        for feat in feature_order:
+            lines.extend(["", f"### `{feat}`"])
+            for r in by_feature[feat]:
+                lines.append(f"- **{r.get('mode')}** — **{r.get('status')}**: {r.get('summary') or ''}")
+                if r.get("error"):
+                    lines.append(f"  - Error: `{r['error']}`")
+                evidence = r.get("evidence") or {}
+                if evidence:
+                    lines.append("```json")
+                    lines.append(json.dumps(evidence, indent=2, ensure_ascii=False))
+                    lines.append("```")
 
     crashes = report.get("crash_reports", [])
     lines.extend(["", f"## Crash Reports ({len(crashes)})", ""])
