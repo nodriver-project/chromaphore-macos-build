@@ -51,7 +51,7 @@ parse_ninja_progress() {
   local logfile="$1"
   [ -f "$logfile" ] || { printf 'waiting'; return 0; }
   local last
-  last="$(tr '\r' '\n' < "$logfile" | grep -oE '^\[[0-9]+/[0-9]+ [0-9]+%\]' | tail -n 1 || true)"
+  last="$(tr '\r' '\n' < "$logfile" | grep -oE '^\[[0-9]+/[0-9]+ +[0-9]+%\]' | tail -n 1 || true)"
   if [ -n "$last" ]; then
     printf '%s' "$last"
   else
