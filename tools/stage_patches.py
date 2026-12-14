@@ -296,8 +296,15 @@ def ensure_clean_private_dir(private_dir: Path) -> None:
         )
 
 
-def ensure_source_outside_git(src_dir: Path, repo_root: Path, flag: str) -> None:
-    """Refuses a source directory that lies under repo_root or inside any git working tree."""
+def ensure_source_outside_git(
+    src_dir: Path, repo_root: Path, flag: str, allow_other_repo: bool = False
+) -> None:
+    """Refuses a source directory under repo_root, and (unless allow_other_repo) inside any git tree.
+
+    The series export lives in another, private git repository and is read from its committed
+    blobs, so --source passes allow_other_repo. Mac-port fixes for private code must sit outside
+    every repository.
+    """
     if not src_dir.is_dir():
         raise RuntimeError(f"{flag} directory not found")
     try:
@@ -306,6 +313,9 @@ def ensure_source_outside_git(src_dir: Path, repo_root: Path, flag: str) -> None
         pass
     else:
         raise RuntimeError(f"{flag} must not lie under the repository root")
+
+    if allow_other_repo:
+        return
 
     for parent in (src_dir, *src_dir.parents):
         if (parent / ".git").exists():
@@ -576,7 +586,9 @@ def main() -> None:
     repo_root = args.repo_root.resolve()
     ensure_clean_private_dir(repo_root / "private")
     if args.source is not None:
-        ensure_source_outside_git(args.source.resolve(), repo_root, "--source")
+        ensure_source_outside_git(
+            args.source.resolve(), repo_root, "--source", allow_other_repo=True
+        )
     if args.mac_port_source is not None:
         ensure_source_outside_git(
             args.mac_port_source.resolve(), repo_root, "--mac-port-source"
