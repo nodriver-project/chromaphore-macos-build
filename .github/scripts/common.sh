@@ -198,6 +198,7 @@ unpack_dir() {
 #   1. Binary files of the public series. BSD patch skips "GIT binary patch" hunks without an error
 #      (run 49147920172: the Markdown viewer's fonts were missing), so git apply adds each one.
 #   2. patches/mac-port/*.patch: macOS port fixes that are not yet folded into the series.
+#   3. private/mac-port/*.enc (SERIES=all only): encrypted macOS port fixes for private code.
 # File times are kept stable across chunks (a stamp per patch version lives in out/Default/.fixups), so
 # ninja rebuilds a fixed file once, not in every chunk.
 apply_fixups() {
@@ -243,6 +244,61 @@ apply_fixups() {
     done < <(sed -n 's#^+++ b/##p' "$p")
     log "Fixups: applied $(basename "$p")"
   done
+
+  if [ "${SERIES:-none}" = "all" ]; then
+    require_key_if_all
+    shopt -s nullglob
+    local priv_port_encs=("$REPO_ROOT"/private/mac-port/*.enc)
+    shopt -u nullglob
+    if [ "${#priv_port_encs[@]}" -gt 0 ]; then
+      local openssl_bin priv_tmp sink total idx enc plain
+      openssl_bin="$(select_openssl)"
+      sink="$(private_err_sink)"
+      priv_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/priv-fixup.XXXXXX")"
+      chmod 700 "$priv_tmp"
+
+      total="${#priv_port_encs[@]}"
+      idx=0
+      for enc in "${priv_port_encs[@]}"; do
+        idx=$((idx + 1))
+        plain="$priv_tmp/current.patch"
+        if ! "$openssl_bin" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+             -pass "file:$KEY_FILE" -in "$enc" -out "$plain" </dev/null >>"$sink" 2>&1; then
+          rm -rf "$priv_tmp"
+          die "Private fixup ${idx}/${total} failed to decrypt"
+        fi
+        if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$plain" </dev/null >/dev/null 2>&1; then
+          rm -f "$plain"
+          continue
+        fi
+        if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
+          rm -rf "$priv_tmp"
+          die "Private fixup ${idx}/${total} failed dry-run"
+        fi
+        if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
+          rm -rf "$priv_tmp"
+          die "Private fixup ${idx}/${total} failed to apply"
+        fi
+        if command -v shasum >/dev/null 2>&1; then
+          sha="$(shasum -a 256 "$enc" 2>>"$sink" | cut -c1-16)"
+        else
+          sha="$(sha256sum "$enc" 2>>"$sink" | cut -c1-16)"
+        fi
+        if [ -z "$sha" ]; then
+          rm -rf "$priv_tmp"
+          die "Private fixup ${idx}/${total} failed to hash"
+        fi
+        stamp="$stamp_dir/$(printf 'private-%04d.%s' "$idx" "$sha")"
+        [ -e "$stamp" ] || : > "$stamp"
+        while IFS= read -r f; do
+          [ -n "$f" ] && [ -e "$SRC_DIR/$f" ] && touch -r "$stamp" "$SRC_DIR/$f" 2>>"$sink" || true
+        done < <(sed -n 's#^+++ b/##p' "$plain" | cut -f1)
+        rm -f "$plain"
+        log "Applied private fixup ${idx}/${total}"
+      done
+      rm -rf "$priv_tmp"
+    fi
+  fi
 }
 
 # Links Homebrew host tools (and bootstrapped gn) where Chromium expects its binaries. Idempotent.

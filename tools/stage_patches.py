@@ -9,6 +9,10 @@ top-level *.patch files, and v8/, skia/, ungoogled/ subdirectories):
     <repo-root>/private/NNNN.patch.enc (numbered in apply order, omitting
     private patch names from the public repo) using OpenSSL AES-256-CBC with
     PBKDF2 (600,000 iterations, SHA-256), matching the GitHub Actions workflow.
+  - With --mac-port-source <dir>, encrypts every *.patch in <dir> (sorted by
+    name, read as raw bytes, refusing all-CRLF files) into
+    <repo-root>/private/mac-port/NNNN.patch.enc with the same cipher and
+    round-trip check. Without --mac-port-source, private/mac-port/ is untouched.
 
 Can also generate a fresh 32-random-byte ASCII key file (no BOM) via
 `--generate-key --key-file <path>`.
@@ -246,6 +250,17 @@ def copy_canonical(src: Path, dst: Path) -> None:
     dst.write_bytes(canonical_patch_bytes(src))
 
 
+def read_plain_patch_bytes(src: Path) -> bytes:
+    """Reads a patch as raw bytes from disk, refusing files whose every line ends in CRLF."""
+    raw = src.read_bytes()
+    crlf = raw.count(b"\r\n")
+    if crlf and crlf == raw.count(b"\n"):
+        raise RuntimeError(
+            f"{src.name}: every line ends in CRLF; stage from LF patches"
+        )
+    return raw
+
+
 def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
     if public_dir.exists():
         shutil.rmtree(public_dir)
@@ -305,9 +320,10 @@ def stage_private(
     if missing:
         raise RuntimeError(f"missing {len(missing)} private patch file(s) in {source}")
 
-    if private_dir.exists():
-        shutil.rmtree(private_dir)
     private_dir.mkdir(parents=True, exist_ok=True)
+    for old in private_dir.glob("*.enc"):
+        if old.is_file():
+            old.unlink()
 
     with temp_openssl_key_file(key) as key_path:
         for idx, name in enumerate(private_list, start=1):
@@ -322,6 +338,38 @@ def stage_private(
     return len(private_list)
 
 
+def stage_private_mac_port(
+    openssl_bin: str,
+    mac_port_source: Path,
+    mac_port_dir: Path,
+    key: str,
+    verify: bool,
+) -> int:
+    if not mac_port_source.is_dir():
+        raise RuntimeError(f"mac-port source directory not found: {mac_port_source}")
+
+    patches = sorted(mac_port_source.glob("*.patch"), key=lambda p: p.name)
+    payloads = [read_plain_patch_bytes(p) for p in patches]
+
+    if mac_port_dir.exists():
+        shutil.rmtree(mac_port_dir)
+    if not payloads:
+        return 0
+    mac_port_dir.mkdir(parents=True, exist_ok=True)
+
+    with temp_openssl_key_file(key) as key_path:
+        for idx, data in enumerate(payloads, start=1):
+            dst = mac_port_dir / f"{idx:04d}.patch.enc"
+            with tempfile.TemporaryDirectory() as plain_dir:
+                plain = Path(plain_dir) / "patch"
+                plain.write_bytes(data)
+                encrypt_file(openssl_bin, plain, dst, key_path)
+                if verify:
+                    verify_roundtrip(openssl_bin, plain, dst, key_path)
+
+    return len(payloads)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stage public patches and encrypt private patches."
@@ -331,6 +379,12 @@ def main() -> None:
         type=Path,
         default=None,
         help="Path to the v158 patch export directory containing PUBLIC-EXCLUDE.txt",
+    )
+    parser.add_argument(
+        "--mac-port-source",
+        type=Path,
+        default=None,
+        help="Path to a folder of plain-text private mac-port *.patch files to encrypt into private/mac-port/",
     )
     parser.add_argument(
         "--key-file",
@@ -370,36 +424,54 @@ def main() -> None:
     if args.generate_key:
         generate_key_file(key_file, force=args.force)
         print(f"Generated 32-byte random ASCII key at {key_file}")
-        if args.source is None:
+        if args.source is None and args.mac_port_source is None:
             return
 
-    if args.source is None:
-        raise RuntimeError("--source is required unless --generate-key is used alone")
+    if args.source is None and args.mac_port_source is None:
+        raise RuntimeError(
+            "--source or --mac-port-source is required unless --generate-key is used alone"
+        )
 
-    source = args.source.resolve()
     repo_root = args.repo_root.resolve()
     openssl_bin = find_openssl(args.openssl)
     key = read_key(key_file)
-    private_list = parse_private_exclude(source / "PUBLIC-EXCLUDE.txt")
-    private_set = set(private_list)
 
-    public_count = stage_public(source, repo_root / "patches" / "public", private_set)
-    private_count = stage_private(
-        openssl_bin,
-        source,
-        repo_root / "private",
-        private_list,
-        key,
-        verify=not args.no_verify,
-    )
+    if args.source is not None:
+        source = args.source.resolve()
+        private_list = parse_private_exclude(source / "PUBLIC-EXCLUDE.txt")
+        private_set = set(private_list)
 
-    print(
-        f"Staged {public_count} public patch entries into {repo_root / 'patches' / 'public'}"
-    )
-    print(
-        f"Encrypted {private_count} private patches into {repo_root / 'private'}"
-        + (" (round-trip verified)" if not args.no_verify else "")
-    )
+        public_count = stage_public(source, repo_root / "patches" / "public", private_set)
+        private_count = stage_private(
+            openssl_bin,
+            source,
+            repo_root / "private",
+            private_list,
+            key,
+            verify=not args.no_verify,
+        )
+
+        print(
+            f"Staged {public_count} public patch entries into {repo_root / 'patches' / 'public'}"
+        )
+        print(
+            f"Encrypted {private_count} private patches into {repo_root / 'private'}"
+            + (" (round-trip verified)" if not args.no_verify else "")
+        )
+
+    if args.mac_port_source is not None:
+        mac_port_count = stage_private_mac_port(
+            openssl_bin,
+            args.mac_port_source.resolve(),
+            repo_root / "private" / "mac-port",
+            key,
+            verify=not args.no_verify,
+        )
+        print(
+            f"Encrypted {mac_port_count} private mac-port patches into "
+            f"{repo_root / 'private' / 'mac-port'}"
+            + (" (round-trip verified)" if not args.no_verify else "")
+        )
 
 
 if __name__ == "__main__":
