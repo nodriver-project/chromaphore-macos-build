@@ -153,7 +153,13 @@ def parse_private_exclude(exclude_file: Path) -> list[str]:
     return private
 
 
-def encrypt_file(openssl_bin: str, src: Path, dst: Path, key_path: Path) -> None:
+def encrypt_file(
+    openssl_bin: str,
+    src: Path,
+    dst: Path,
+    key_path: Path,
+    label: str | None = None,
+) -> None:
     cmd = [
         openssl_bin,
         "enc",
@@ -174,12 +180,36 @@ def encrypt_file(openssl_bin: str, src: Path, dst: Path, key_path: Path) -> None
         check=False,
     )
     if result.returncode != 0:
+        what = label if label is not None else src.name
         raise RuntimeError(
-            f"openssl enc failed (exit {result.returncode}) while encrypting {src.name}"
+            f"openssl enc failed (exit {result.returncode}) while encrypting {what}"
         )
     header = dst.read_bytes()[: len(OPENSSL_MAGIC)]
     if header != OPENSSL_MAGIC:
-        raise RuntimeError(f"encrypted output missing OpenSSL Salted__ header: {dst}")
+        raise RuntimeError(f"encrypted output missing OpenSSL Salted__ header: {dst.name}")
+
+
+def decrypt_bytes(openssl_bin: str, enc: Path, key_path: Path) -> bytes | None:
+    cmd = [
+        openssl_bin,
+        "enc",
+        "-d",
+        *OPENSSL_CIPHER_ARGS,
+        "-pass",
+        f"file:{key_path}",
+        "-in",
+        str(enc),
+    ]
+    result = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
 
 
 def verify_roundtrip(openssl_bin: str, src: Path, enc: Path, key_path: Path) -> None:
@@ -250,14 +280,84 @@ def copy_canonical(src: Path, dst: Path) -> None:
     dst.write_bytes(canonical_patch_bytes(src))
 
 
-def read_plain_patch_bytes(src: Path) -> bytes:
-    """Reads a patch as raw bytes from disk, refusing files whose every line ends in CRLF."""
-    raw = src.read_bytes()
-    crlf = raw.count(b"\r\n")
-    if crlf and crlf == raw.count(b"\n"):
+def ensure_clean_private_dir(private_dir: Path) -> None:
+    """Refuses to run if private/ contains any file that is not *.enc."""
+    if not private_dir.exists():
+        return
+    stray = sum(
+        1
+        for entry in private_dir.rglob("*")
+        if not entry.is_dir() and not entry.name.endswith(".enc")
+    )
+    if stray:
         raise RuntimeError(
-            f"{src.name}: every line ends in CRLF; stage from LF patches"
+            f"refusing to run: private/ contains {stray} non-.enc file(s); "
+            "remove plain-text files from private/ first"
         )
+
+
+def ensure_source_outside_git(src_dir: Path, repo_root: Path, flag: str) -> None:
+    """Refuses a source directory that lies under repo_root or inside any git working tree."""
+    if not src_dir.is_dir():
+        raise RuntimeError(f"{flag} directory not found")
+    try:
+        src_dir.relative_to(repo_root)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError(f"{flag} must not lie under the repository root")
+
+    for parent in (src_dir, *src_dir.parents):
+        if (parent / ".git").exists():
+            raise RuntimeError(f"{flag} must not be inside a git working tree")
+
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(src_dir), "rev-parse", "--is-inside-work-tree"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip() == "true":
+            raise RuntimeError(f"{flag} must not be inside a git working tree")
+    except FileNotFoundError:
+        pass
+
+
+def validate_patch_bytes(data: bytes, label: str) -> None:
+    """Validates a plain-text unified diff patch before staging."""
+    if data.startswith(
+        (b"\xef\xbb\xbf", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
+    ):
+        raise RuntimeError(f"{label}: patch contains a byte-order mark (BOM)")
+    if b"\x00" in data:
+        raise RuntimeError(f"{label}: patch contains a NUL byte")
+    crlf = data.count(b"\r\n")
+    if crlf and crlf == data.count(b"\n"):
+        raise RuntimeError(f"{label}: every line ends in CRLF; stage from LF patches")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"{label}: patch is not valid UTF-8") from exc
+    lines = text.splitlines()
+    has_target = any(
+        line.startswith("+++ b/") and line[6:].split("\t", 1)[0].strip()
+        for line in lines
+    )
+    if not has_target:
+        raise RuntimeError(f"{label}: patch has no '+++ b/' header line")
+    if not any(line.startswith("@@") for line in lines):
+        raise RuntimeError(f"{label}: patch has no '@@' hunk header line")
+
+
+def read_plain_patch_bytes(src: Path, label: str) -> bytes:
+    """Reads and validates a patch as raw bytes from disk."""
+    try:
+        raw = src.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"{label}: failed to read file") from exc
+    validate_patch_bytes(raw, label)
     return raw
 
 
@@ -321,19 +421,27 @@ def stage_private(
         raise RuntimeError(f"missing {len(missing)} private patch file(s) in {source}")
 
     private_dir.mkdir(parents=True, exist_ok=True)
-    for old in private_dir.glob("*.enc"):
-        if old.is_file():
-            old.unlink()
+    expected_names: set[str] = set()
 
     with temp_openssl_key_file(key) as key_path:
         for idx, name in enumerate(private_list, start=1):
             dst = private_dir / f"{idx:04d}.patch.enc"
+            expected_names.add(dst.name)
+            data = canonical_patch_bytes(source / name)
+            if dst.is_file():
+                existing = decrypt_bytes(openssl_bin, dst, key_path)
+                if existing is not None and existing == data:
+                    continue
             with tempfile.TemporaryDirectory() as plain_dir:
                 plain = Path(plain_dir) / "patch"
-                plain.write_bytes(canonical_patch_bytes(source / name))
-                encrypt_file(openssl_bin, plain, dst, key_path)
+                plain.write_bytes(data)
+                encrypt_file(openssl_bin, plain, dst, key_path, label=f"private patch #{idx}")
                 if verify:
                     verify_roundtrip(openssl_bin, plain, dst, key_path)
+
+    for old in private_dir.glob("*.enc"):
+        if old.is_file() and old.name not in expected_names:
+            old.unlink()
 
     return len(private_list)
 
@@ -344,28 +452,56 @@ def stage_private_mac_port(
     mac_port_dir: Path,
     key: str,
     verify: bool,
+    allow_empty: bool = False,
 ) -> int:
     if not mac_port_source.is_dir():
-        raise RuntimeError(f"mac-port source directory not found: {mac_port_source}")
+        raise RuntimeError("mac-port source directory not found")
 
     patches = sorted(mac_port_source.glob("*.patch"), key=lambda p: p.name)
-    payloads = [read_plain_patch_bytes(p) for p in patches]
-
-    if mac_port_dir.exists():
-        shutil.rmtree(mac_port_dir)
-    if not payloads:
+    if not patches:
+        if not allow_empty:
+            raise RuntimeError(
+                "mac-port source directory contains no *.patch files "
+                "(pass --allow-empty to clear private/mac-port/)"
+            )
+        if mac_port_dir.exists():
+            for old in mac_port_dir.glob("*.enc"):
+                if old.is_file():
+                    old.unlink()
+            try:
+                mac_port_dir.rmdir()
+            except OSError:
+                pass
         return 0
+
+    payloads = [
+        read_plain_patch_bytes(p, f"mac-port patch #{idx}")
+        for idx, p in enumerate(patches, start=1)
+    ]
+
     mac_port_dir.mkdir(parents=True, exist_ok=True)
+    expected_names: set[str] = set()
 
     with temp_openssl_key_file(key) as key_path:
         for idx, data in enumerate(payloads, start=1):
             dst = mac_port_dir / f"{idx:04d}.patch.enc"
+            expected_names.add(dst.name)
+            if dst.is_file():
+                existing = decrypt_bytes(openssl_bin, dst, key_path)
+                if existing is not None and existing == data:
+                    continue
             with tempfile.TemporaryDirectory() as plain_dir:
                 plain = Path(plain_dir) / "patch"
                 plain.write_bytes(data)
-                encrypt_file(openssl_bin, plain, dst, key_path)
+                encrypt_file(
+                    openssl_bin, plain, dst, key_path, label=f"mac-port patch #{idx}"
+                )
                 if verify:
                     verify_roundtrip(openssl_bin, plain, dst, key_path)
+
+    for old in mac_port_dir.glob("*.enc"):
+        if old.is_file() and old.name not in expected_names:
+            old.unlink()
 
     return len(payloads)
 
@@ -418,6 +554,11 @@ def main() -> None:
         action="store_true",
         help="Skip in-memory decrypt round-trip verification",
     )
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow --mac-port-source with no *.patch files (clears private/mac-port/)",
+    )
     args = parser.parse_args()
 
     key_file = args.key_file.resolve()
@@ -433,6 +574,14 @@ def main() -> None:
         )
 
     repo_root = args.repo_root.resolve()
+    ensure_clean_private_dir(repo_root / "private")
+    if args.source is not None:
+        ensure_source_outside_git(args.source.resolve(), repo_root, "--source")
+    if args.mac_port_source is not None:
+        ensure_source_outside_git(
+            args.mac_port_source.resolve(), repo_root, "--mac-port-source"
+        )
+
     openssl_bin = find_openssl(args.openssl)
     key = read_key(key_file)
 
@@ -466,6 +615,7 @@ def main() -> None:
             repo_root / "private" / "mac-port",
             key,
             verify=not args.no_verify,
+            allow_empty=args.allow_empty,
         )
         print(
             f"Encrypted {mac_port_count} private mac-port patches into "

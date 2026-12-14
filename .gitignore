@@ -6,3 +6,8 @@ build/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Never track unencrypted files under private/
+/private/**
+!/private/**/
+!/private/**/*.enc

@@ -208,7 +208,7 @@ if [ "$SERIES" = "all" ]; then
   PRIV_TMP=""
 fi
 
-apply_fixups
+apply_fixups --record-source
 
 PREPARE_LOG="${PRIVATE_LOG_DIR:-$RUNNER_TEMP}/prepare.log"
 

@@ -192,25 +192,128 @@ unpack_dir() {
   fi
 }
 
-# apply_fixups: source fixes on top of the patch series, safe to repeat. prepare.sh calls it, and so does
-# every build chunk, so a fix pushed after a run's source was packed reaches a resumed run without a new
-# prepare and without recompiling what is already built.
+_FIXUP_TMP_DIRS=()
+_FIXUP_TRAP_INSTALLED=0
+_PREV_EXIT_TRAP=""
+
+cleanup_fixup_tmps() {
+  local d
+  for d in "${_FIXUP_TMP_DIRS[@]+"${_FIXUP_TMP_DIRS[@]}"}"; do
+    [ -n "$d" ] && rm -rf "$d"
+  done
+  _FIXUP_TMP_DIRS=()
+}
+
+_run_fixup_exit_trap() {
+  local rc=$?
+  cleanup_fixup_tmps
+  if [ -n "${_PREV_EXIT_TRAP:-}" ]; then
+    set +e
+    (exit "$rc")
+    eval "$_PREV_EXIT_TRAP"
+  fi
+  return "$rc"
+}
+
+ensure_fixup_exit_trap() {
+  if [ "${_FIXUP_TRAP_INSTALLED:-0}" -eq 1 ]; then
+    return 0
+  fi
+  local existing
+  existing="$(trap -p EXIT || true)"
+  if [ -n "$existing" ]; then
+    eval "set -- $existing"
+    if [ "$#" -ge 3 ] && [ "$2" = "--" ]; then
+      _PREV_EXIT_TRAP="$3"
+    fi
+  fi
+  trap '_run_fixup_exit_trap' EXIT
+  if [ -z "$(trap -p INT || true)" ]; then
+    trap 'exit 130' INT
+  fi
+  if [ -z "$(trap -p TERM || true)" ]; then
+    trap 'exit 143' TERM
+  fi
+  _FIXUP_TRAP_INSTALLED=1
+}
+
+hash_file_sha256() {
+  local file="$1" err_sink="${2:-}" out=""
+  if command -v shasum >/dev/null 2>&1; then
+    if [ -n "$err_sink" ]; then
+      out="$(shasum -a 256 "$file" 2>>"$err_sink")" || return 1
+    else
+      out="$(shasum -a 256 "$file")" || return 1
+    fi
+  elif command -v sha256sum >/dev/null 2>&1; then
+    if [ -n "$err_sink" ]; then
+      out="$(sha256sum "$file" 2>>"$err_sink")" || return 1
+    else
+      out="$(sha256sum "$file")" || return 1
+    fi
+  else
+    return 1
+  fi
+  out="${out%% *}"
+  out="${out#\\}"
+  if [ "${#out}" -eq 64 ]; then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  return 1
+}
+
+extract_patch_files() {
+  local patch_file="$1" err_sink="${2:-}"
+  if [ -n "$err_sink" ]; then
+    sed -n 's#^+++ b/##p' "$patch_file" 2>>"$err_sink" | cut -f1 | sed '/^$/d'
+  else
+    sed -n 's#^+++ b/##p' "$patch_file" | cut -f1 | sed '/^$/d'
+  fi
+}
+
+# apply_fixups [--record-source]: source fixes on top of the patch series, safe to repeat.
+# prepare.sh calls it with --record-source (writing plain SHA-256s to src/.chromaphore-fixups),
+# and every build chunk calls it without that flag so a fix pushed after a run's source was
+# packed reaches a resumed run without a new prepare and without recompiling what is already built.
 #   1. Binary files of the public series. BSD patch skips "GIT binary patch" hunks without an error
 #      (run 49147920172: the Markdown viewer's fonts were missing), so git apply adds each one.
 #   2. patches/mac-port/*.patch: macOS port fixes that are not yet folded into the series.
 #   3. private/mac-port/*.enc (SERIES=all only): encrypted macOS port fixes for private code.
-# File times are kept stable across chunks (a stamp per patch version lives in out/Default/.fixups), so
-# ninja rebuilds a fixed file once, not in every chunk.
+# File times are kept stable across chunks (a stamp + file list per patch version live in
+# out/Default/.fixups), never moving backwards when multiple fixups touch the same file.
 apply_fixups() {
+  local record_source=0
+  if [ "${1:-}" = "--record-source" ]; then
+    record_source=1
+  fi
   [ "${SERIES:-none}" != "none" ] || return 0
-  local stamp_dir="$OUT_DIR/.fixups" p f sha stamp added=0
+
+  local stamp_dir="$OUT_DIR/.fixups"
+  local marker="$SRC_DIR/.chromaphore-fixups"
+  local p f sha full_sha stamp added=0
+  local sink=""
+  [ "${SERIES:-none}" != "all" ] || sink="$(private_err_sink)"
+
   mkdir -p "$stamp_dir"
+  ensure_fixup_exit_trap
+
+  local fixup_tmp
+  fixup_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/fixup-work.XXXXXX")"
+  chmod 700 "$fixup_tmp"
+  _FIXUP_TMP_DIRS+=("$fixup_tmp")
+
   shopt -s nullglob
   local series_patches=("$REPO_ROOT"/patches/public/0*.patch)
   local port_patches=("$REPO_ROOT"/patches/mac-port/*.patch)
+  local priv_port_encs=()
+  if [ "${SERIES:-none}" = "all" ]; then
+    require_key_if_all
+    priv_port_encs=("$REPO_ROOT"/private/mac-port/*.enc)
+  fi
   shopt -u nullglob
 
-  for p in "${series_patches[@]}"; do
+  for p in "${series_patches[@]+"${series_patches[@]}"}"; do
     grep -q '^GIT binary patch' "$p" || continue
     while IFS= read -r f; do
       [ -e "$SRC_DIR/$f" ] && continue
@@ -224,81 +327,218 @@ apply_fixups() {
   done
   [ "$added" -eq 0 ] || log "Fixups: added $added binary files the patch tool had skipped"
 
-  for p in "${port_patches[@]}"; do
-    if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$p" </dev/null >/dev/null 2>&1; then
-      continue  # this source already has it
+  local active_shas="$fixup_tmp/active_shas"
+  local active_stamps="$fixup_tmp/active_stamps"
+  local stamped_files="$fixup_tmp/stamped_files"
+  local pending_touches="$fixup_tmp/pending_touches"
+  local new_marker="$fixup_tmp/marker.new"
+  : > "$active_shas"
+  : > "$active_stamps"
+  : > "$stamped_files"
+  : > "$pending_touches"
+  : > "$new_marker"
+
+  local pub_shas=()
+  local pub_stamps=()
+  for p in "${port_patches[@]+"${port_patches[@]}"}"; do
+    if ! full_sha="$(hash_file_sha256 "$p" "$sink")"; then
+      die "Mac-port patch failed to hash: $(basename "$p")"
     fi
+    sha="${full_sha:0:16}"
+    stamp="$(basename "$p").$sha"
+    pub_shas+=("$full_sha")
+    pub_stamps+=("$stamp")
+    printf '%s\n' "$full_sha" >> "$active_shas"
+    printf '%s\n' "$stamp" >> "$active_stamps"
+  done
+
+  local priv_plains=()
+  local priv_shas=()
+  local priv_stamps=()
+  local priv_total="${#priv_port_encs[@]}"
+  if [ "$priv_total" -gt 0 ]; then
+    local openssl_bin idx=0 enc plain
+    openssl_bin="$(select_openssl)"
+    for enc in "${priv_port_encs[@]}"; do
+      idx=$((idx + 1))
+      plain="$fixup_tmp/priv-$(printf '%04d' "$idx").patch"
+      if ! "$openssl_bin" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+           -pass "file:$KEY_FILE" -in "$enc" -out "$plain" </dev/null >>"$sink" 2>&1; then
+        die "Private fixup ${idx}/${priv_total} failed to decrypt"
+      fi
+      if ! full_sha="$(hash_file_sha256 "$plain" "$sink")"; then
+        die "Private fixup ${idx}/${priv_total} failed to hash"
+      fi
+      sha="${full_sha:0:16}"
+      stamp="private.$sha"
+      priv_plains+=("$plain")
+      priv_shas+=("$full_sha")
+      priv_stamps+=("$stamp")
+      printf '%s\n' "$full_sha" >> "$active_shas"
+      printf '%s\n' "$stamp" >> "$active_stamps"
+    done
+  fi
+
+  local use_marker=0
+  if [ "$record_source" -eq 0 ] && [ -f "$marker" ]; then
+    use_marker=1
+    local msha
+    while IFS= read -r msha; do
+      [ -n "$msha" ] || continue
+      if ! grep -Fxq "$msha" "$active_shas" 2>/dev/null; then
+        die "a fixup in this source was changed or removed; start a fresh run"
+      fi
+    done < "$marker"
+  fi
+
+  local s base stale_count=0
+  shopt -s nullglob
+  local existing_stamps=("$stamp_dir"/*)
+  shopt -u nullglob
+  for s in "${existing_stamps[@]+"${existing_stamps[@]}"}"; do
+    case "$s" in
+      *.files) continue ;;
+    esac
+    base="$(basename "$s")"
+    if ! grep -Fxq "$base" "$active_stamps" 2>/dev/null; then
+      if [ -f "$s.files" ]; then
+        while IFS= read -r f; do
+          if [ -n "$f" ] && [ -e "$SRC_DIR/$f" ]; then
+            if [ -n "$sink" ]; then
+              touch "$SRC_DIR/$f" 2>>"$sink" || true
+            else
+              touch "$SRC_DIR/$f" || true
+            fi
+            printf '%s\n' "$f" >> "$stamped_files"
+          fi
+        done < "$s.files"
+      fi
+      rm -f "$s" "$s.files"
+      stale_count=$((stale_count + 1))
+    fi
+  done
+  for s in "${existing_stamps[@]+"${existing_stamps[@]}"}"; do
+    case "$s" in
+      *.files)
+        [ -e "${s%.files}" ] || rm -f "$s"
+        ;;
+    esac
+  done
+  [ "$stale_count" -eq 0 ] || log "Fixups: cleared $stale_count stale fixup stamp(s)"
+
+  local i=0 files_tmp="$fixup_tmp/current.files"
+  for p in "${port_patches[@]+"${port_patches[@]}"}"; do
+    full_sha="${pub_shas[$i]}"
+    stamp="$stamp_dir/${pub_stamps[$i]}"
+    i=$((i + 1))
+
+    extract_patch_files "$p" "$sink" > "$files_tmp"
+    if [ ! -s "$files_tmp" ]; then
+      die "Mac-port patch lists no target files: $(basename "$p")"
+    fi
+
+    if [ "$use_marker" -eq 1 ]; then
+      if grep -Fxq "$full_sha" "$marker" 2>/dev/null; then
+        continue
+      fi
+    else
+      if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$p" </dev/null >/dev/null 2>&1; then
+        [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
+        continue
+      fi
+    fi
+
     # With series=all the source holds private changes, and patch reports where hunks landed in them:
     # its output goes to the encrypted log, never the public one.
-    local sink=/dev/stdout
-    [ "${SERIES:-none}" != "all" ] || sink="$(private_err_sink)"
-    if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1; then
-      die "Mac-port patch failed dry-run: $(basename "$p")"
+    if [ -n "$sink" ]; then
+      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1; then
+        die "Mac-port patch failed dry-run: $(basename "$p")"
+      fi
+      patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1
+    else
+      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null; then
+        die "Mac-port patch failed dry-run: $(basename "$p")"
+      fi
+      patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null
     fi
-    patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1
-    sha="$(shasum -a 256 "$p" | cut -c1-16)"
-    stamp="$stamp_dir/$(basename "$p").$sha"
     [ -e "$stamp" ] || : > "$stamp"
+    cp "$files_tmp" "$stamp.files"
     while IFS= read -r f; do
-      touch -r "$stamp" "$SRC_DIR/$f"
-    done < <(sed -n 's#^+++ b/##p' "$p")
+      [ -n "$f" ] && printf '%s\t%s\n' "$stamp" "$f" >> "$pending_touches"
+    done < "$files_tmp"
+    [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
     log "Fixups: applied $(basename "$p")"
   done
 
-  if [ "${SERIES:-none}" = "all" ]; then
-    require_key_if_all
-    shopt -s nullglob
-    local priv_port_encs=("$REPO_ROOT"/private/mac-port/*.enc)
-    shopt -u nullglob
-    if [ "${#priv_port_encs[@]}" -gt 0 ]; then
-      local openssl_bin priv_tmp sink total idx enc plain
-      openssl_bin="$(select_openssl)"
-      sink="$(private_err_sink)"
-      priv_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/priv-fixup.XXXXXX")"
-      chmod 700 "$priv_tmp"
+  if [ "$priv_total" -gt 0 ]; then
+    local idx=0 pos
+    for (( idx=0; idx<priv_total; idx++ )); do
+      pos=$((idx + 1))
+      plain="${priv_plains[$idx]}"
+      full_sha="${priv_shas[$idx]}"
+      stamp="$stamp_dir/${priv_stamps[$idx]}"
 
-      total="${#priv_port_encs[@]}"
-      idx=0
-      for enc in "${priv_port_encs[@]}"; do
-        idx=$((idx + 1))
-        plain="$priv_tmp/current.patch"
-        if ! "$openssl_bin" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
-             -pass "file:$KEY_FILE" -in "$enc" -out "$plain" </dev/null >>"$sink" 2>&1; then
-          rm -rf "$priv_tmp"
-          die "Private fixup ${idx}/${total} failed to decrypt"
-        fi
-        if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$plain" </dev/null >/dev/null 2>&1; then
+      extract_patch_files "$plain" "$sink" > "$files_tmp"
+      if [ ! -s "$files_tmp" ]; then
+        die "Private fixup ${pos}/${priv_total} lists no target files"
+      fi
+
+      if [ "$use_marker" -eq 1 ]; then
+        if grep -Fxq "$full_sha" "$marker" 2>/dev/null; then
           rm -f "$plain"
           continue
         fi
-        if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
-          rm -rf "$priv_tmp"
-          die "Private fixup ${idx}/${total} failed dry-run"
+      else
+        if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$plain" </dev/null >/dev/null 2>&1; then
+          [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
+          rm -f "$plain"
+          continue
         fi
-        if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
-          rm -rf "$priv_tmp"
-          die "Private fixup ${idx}/${total} failed to apply"
-        fi
-        if command -v shasum >/dev/null 2>&1; then
-          sha="$(shasum -a 256 "$enc" 2>>"$sink" | cut -c1-16)"
-        else
-          sha="$(sha256sum "$enc" 2>>"$sink" | cut -c1-16)"
-        fi
-        if [ -z "$sha" ]; then
-          rm -rf "$priv_tmp"
-          die "Private fixup ${idx}/${total} failed to hash"
-        fi
-        stamp="$stamp_dir/$(printf 'private-%04d.%s' "$idx" "$sha")"
-        [ -e "$stamp" ] || : > "$stamp"
-        while IFS= read -r f; do
-          [ -n "$f" ] && [ -e "$SRC_DIR/$f" ] && touch -r "$stamp" "$SRC_DIR/$f" 2>>"$sink" || true
-        done < <(sed -n 's#^+++ b/##p' "$plain" | cut -f1)
-        rm -f "$plain"
-        log "Applied private fixup ${idx}/${total}"
-      done
-      rm -rf "$priv_tmp"
-    fi
+      fi
+
+      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
+        die "Private fixup ${pos}/${priv_total} failed dry-run"
+      fi
+      if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
+        die "Private fixup ${pos}/${priv_total} failed to apply"
+      fi
+      [ -e "$stamp" ] || : > "$stamp"
+      cp "$files_tmp" "$stamp.files"
+      while IFS= read -r f; do
+        [ -n "$f" ] && printf '%s\t%s\n' "$stamp" "$f" >> "$pending_touches"
+      done < "$files_tmp"
+      rm -f "$plain"
+      [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
+      log "Applied private fixup ${pos}/${priv_total}"
+    done
   fi
+
+  local ts_stamp ts_file
+  while IFS=$'\t' read -r ts_stamp ts_file; do
+    [ -n "$ts_file" ] && [ -e "$SRC_DIR/$ts_file" ] || continue
+    if grep -Fxq "$ts_file" "$stamped_files" 2>/dev/null; then
+      if [ "$ts_stamp" -nt "$SRC_DIR/$ts_file" ]; then
+        if [ -n "$sink" ]; then
+          touch -r "$ts_stamp" "$SRC_DIR/$ts_file" 2>>"$sink" || true
+        else
+          touch -r "$ts_stamp" "$SRC_DIR/$ts_file" || true
+        fi
+      fi
+    else
+      if [ -n "$sink" ]; then
+        touch -r "$ts_stamp" "$SRC_DIR/$ts_file" 2>>"$sink" || true
+      else
+        touch -r "$ts_stamp" "$SRC_DIR/$ts_file" || true
+      fi
+      printf '%s\n' "$ts_file" >> "$stamped_files"
+    fi
+  done < "$pending_touches"
+
+  if [ "$record_source" -eq 1 ]; then
+    cp "$new_marker" "$marker"
+  fi
+
+  cleanup_fixup_tmps
 }
 
 # Links Homebrew host tools (and bootstrapped gn) where Chromium expects its binaries. Idempotent.
