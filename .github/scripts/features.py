@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import datetime
 import hashlib
 import http.server
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -1430,6 +1432,14 @@ def test_paste(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dic
 
 def test_paste_cmd_v(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dict[str, Any]:
     """Sets the private clipboard via writeClipboard and sends Cmd+V via dispatchKeyChord (modifiers=4, key='v')."""
+    if sys.platform != "darwin":
+        return make_result(
+            "paste_cmd_v",
+            mode,
+            "not available",
+            "not checked on this platform (Cmd+V is macOS-only)",
+            evidence={"platform": sys.platform, "skipped": True},
+        )
     try:
         navigate_and_wait(cdp, session_id, f"{base_url}/typing", timeout=20.0)
         pointer_state: dict[str, float | None] = {"x": None, "y": None}
@@ -1778,6 +1788,58 @@ def test_video_recording(
         return make_result("video_recording", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
+def _probe_frame_stream_ipc(shm_name: str, event_name: str) -> tuple[str | None, bool]:
+    """Reads the 4-byte magic from frame-stream shared memory and checks the event handle/FIFO."""
+    magic: str | None = None
+    event_ok = False
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.OpenFileMappingW.restype = ctypes.c_void_p
+        kernel32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+        kernel32.MapViewOfFile.restype = ctypes.c_void_p
+        kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        kernel32.UnmapViewOfFile.restype = ctypes.c_int
+        kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        FILE_MAP_READ = 0x0004
+        SYNCHRONIZE = 0x00100000
+
+        if shm_name:
+            h_map = kernel32.OpenFileMappingW(FILE_MAP_READ, 0, shm_name)
+            if h_map:
+                try:
+                    ptr = kernel32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 4)
+                    if ptr:
+                        try:
+                            magic = ctypes.string_at(ptr, 4).decode("latin-1", errors="replace")
+                        finally:
+                            kernel32.UnmapViewOfFile(ptr)
+                finally:
+                    kernel32.CloseHandle(h_map)
+        if event_name:
+            h_ev = kernel32.OpenEventW(SYNCHRONIZE, 0, event_name)
+            if h_ev:
+                event_ok = True
+                kernel32.CloseHandle(h_ev)
+        return magic, event_ok
+
+    if shm_name:
+        shm_path = Path(shm_name)
+        if not shm_path.is_file() and shm_name.startswith("/"):
+            alt = Path("/dev/shm") / shm_name.lstrip("/")
+            if alt.is_file():
+                shm_path = alt
+        if shm_path.is_file():
+            magic = shm_path.read_bytes()[:4].decode("latin-1", errors="replace")
+    if event_name and os.path.exists(event_name):
+        event_ok = stat.S_ISFIFO(os.stat(event_name).st_mode)
+    return magic, event_ok
+
+
 def test_frame_stream(cdp: CDPClient, session_id: str, mode: str) -> dict[str, Any]:
     started = False
     try:
@@ -1790,12 +1852,7 @@ def test_frame_stream(cdp: CDPClient, session_id: str, mode: str) -> dict[str, A
         started = True
         shm_name = res.get("sharedMemoryName", "")
         event_name = res.get("eventName", "")
-        magic = None
-        if shm_name and Path(shm_name).is_file():
-            magic = Path(shm_name).read_bytes()[:4].decode("latin-1", errors="replace")
-        fifo_ok = False
-        if event_name and os.path.exists(event_name):
-            fifo_ok = stat.S_ISFIFO(os.stat(event_name).st_mode)
+        magic, fifo_ok = _probe_frame_stream_ipc(shm_name, event_name)
         cdp.call("Page.stopFrameStream", {}, session_id=session_id, timeout=10.0)
         started = False
         ok = bool(shm_name) and magic == "NFRM" and (fifo_ok if sys.platform != "win32" else True)
@@ -1839,7 +1896,7 @@ def test_agent_fetch(
         shot_before_bytes = 0
         shot_during_bytes = 0
 
-        if mode == "headed":
+        if mode == "headed" and sys.platform == "darwin":
             if browser_pid is not None:
                 before_windows = count_macos_windows_for_pid(browser_pid)
             before_path = output_dir / "agent-fetch-headed-before.png"
@@ -1891,11 +1948,14 @@ def test_agent_fetch(
             and "Agent Fetch Heading" in md
             and (extra_window is not True)
         )
-        win_note = (
-            f", windows={w_before}->{w_during} (extra={extra_window})"
-            if extra_window is not None
-            else (f", screencapture={shot_before_bytes}B/{shot_during_bytes}B" if mode == "headed" else "")
-        )
+        if extra_window is not None:
+            win_note = f", windows={w_before}->{w_during} (extra={extra_window})"
+        elif mode == "headed" and sys.platform == "darwin":
+            win_note = f", screencapture={shot_before_bytes}B/{shot_during_bytes}B"
+        elif mode == "headed":
+            win_note = ", window_check=not checked on this platform"
+        else:
+            win_note = ""
         summary = (
             f"outcome={res.get('outcome')}, status={res.get('status')}, "
             f"title={res.get('title')!r}, md={len(md)}ch, links={len(links)}{win_note}"
@@ -1958,8 +2018,13 @@ def test_headless_identity(cdp: CDPClient, session_id: str, base_url: str) -> di
         ah = data.get("availHeight", 0)
         dpr = data.get("devicePixelRatio", 0)
         looks_headless_default = (w == 800 and h == 600) or (ah == h and dpr == 1 and w <= 800)
-        looks_mac_display = (w >= 1280 and h >= 720 and (ah < h or dpr >= 2))
-        verdict = "real-mac-like" if looks_mac_display else ("headless-default" if looks_headless_default else "non-default-no-insets")
+        if sys.platform == "darwin":
+            looks_real_display = (w >= 1280 and h >= 720 and (ah < h or dpr >= 2))
+            good_verdict = "real-mac-like"
+        else:
+            looks_real_display = (w >= 1024 and h >= 720 and not looks_headless_default and (ah < h or dpr >= 2))
+            good_verdict = "real-desktop-like"
+        verdict = good_verdict if looks_real_display else ("headless-default" if looks_headless_default else "non-default-no-insets")
         summary = (
             f"{verdict}: screen={w}x{h} avail={aw}x{ah} dpr={dpr} "
             f"outer={data.get('outerWidth')}x{data.get('outerHeight')} "
@@ -1968,10 +2033,10 @@ def test_headless_identity(cdp: CDPClient, session_id: str, base_url: str) -> di
         return make_result(
             "headless_identity",
             "headless",
-            "works" if looks_mac_display else "fails",
+            "works" if looks_real_display else "fails",
             summary,
             evidence={"metrics": data, "verdict": verdict},
-            error=None if looks_mac_display else f"Headless screen metrics look like {verdict}",
+            error=None if looks_real_display else f"Headless screen metrics look like {verdict}",
         )
     except Exception as exc:
         return make_result("headless_identity", "headless", classify_error_status(exc), str(exc), error=str(exc))
@@ -2233,12 +2298,17 @@ def test_identity_https(cdp: CDPClient, session_id: str, mode: str) -> dict[str,
             issues.append("HeadlessChrome in UA")
         if webdriver is not False:
             issues.append(f"webdriver={webdriver}")
-        if platform != "MacIntel":
-            issues.append(f"platform={platform!r}")
-        if win_voices:
-            issues.append(f"Windows voices on Mac ({win_voices[:3]})")
-        if playready_claimed:
-            issues.append("PlayReady claimed on Mac")
+        if sys.platform == "darwin":
+            if platform != "MacIntel":
+                issues.append(f"platform={platform!r}")
+            if win_voices:
+                issues.append(f"Windows voices on Mac ({win_voices[:3]})")
+            if playready_claimed:
+                issues.append("PlayReady claimed on Mac")
+        else:
+            # Windows and Linux release builds both present as Windows (Win32) by design.
+            if platform != "Win32":
+                issues.append(f"platform={platform!r}")
 
         ok = len(issues) == 0
         he = ((data.get("userAgentData") or {}).get("highEntropy") or {})
@@ -2395,11 +2465,17 @@ def test_canvas_text(cdp: CDPClient, session_id: str, mode: str, base_url: str) 
 def _detect_stable_version_platform(app_binary: Path | None) -> str | None:
     if app_binary is None:
         return None
-    frameworks_dir = app_binary.parent.parent / "Frameworks"
-    candidates = list(frameworks_dir.rglob("Chromium Framework")) if frameworks_dir.is_dir() else []
-    candidates = [p for p in candidates if p.is_file() and not p.is_symlink()]
-    if not candidates:
-        candidates = [app_binary]
+    if sys.platform == "darwin":
+        frameworks_dir = app_binary.parent.parent / "Frameworks"
+        candidates = list(frameworks_dir.rglob("Chromium Framework")) if frameworks_dir.is_dir() else []
+        candidates = [p for p in candidates if p.is_file() and not p.is_symlink()]
+        if not candidates:
+            candidates = [app_binary]
+    elif sys.platform == "win32":
+        chrome_dll = app_binary.parent / "chrome.dll"
+        candidates = [p for p in (chrome_dll, app_binary) if p.is_file()]
+    else:
+        candidates = [app_binary] if app_binary.is_file() else []
     prefix = b"versionhistory.googleapis.com/v1/chrome/platforms/"
     for binary in candidates:
         try:
@@ -2427,7 +2503,20 @@ def test_stable_version_lookup(
     plist_version: str | None,
     app_binary: Path | None = None,
 ) -> dict[str, Any]:
-    releases_path = Path.home() / "Library" / "Application Support" / "Served Chrome Releases"
+    if sys.platform == "darwin":
+        releases_path = Path.home() / "Library" / "Application Support" / "Served Chrome Releases"
+        expected_platforms: tuple[str | None, ...] = (None, "mac_arm64", "mac")
+        expected_label = "mac_arm64/mac"
+    elif sys.platform == "win32":
+        local_app_data = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        releases_path = local_app_data / "Served Chrome Releases"
+        expected_platforms = (None, "win64", "win")
+        expected_label = "win64/win"
+    else:
+        xdg_config = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        releases_path = xdg_config / "Served Chrome Releases"
+        expected_platforms = (None, "win64", "win", "linux")
+        expected_label = "win64/win/linux"
     reported_path = profile_dir / "Reported Chrome Version"
     releases_data = None
     reported_text = None
@@ -2441,7 +2530,7 @@ def test_stable_version_lookup(
 
     count = len((releases_data or {}).get("releases", [])) if isinstance(releases_data, dict) else 0
     platform = _detect_stable_version_platform(app_binary)
-    platform_ok = platform in (None, "mac_arm64", "mac")
+    platform_ok = platform in expected_platforms
     ok = releases_path.is_file() and count > 0 and platform_ok
     summary = (
         f"Served Chrome Releases exists={releases_path.is_file()} ({count} releases), "
@@ -2467,7 +2556,7 @@ def test_stable_version_lookup(
             None
             if ok
             else (
-                f"Expected mac_arm64/mac stable-version platform, found {platform!r}"
+                f"Expected {expected_label} stable-version platform, found {platform!r}"
                 if not platform_ok
                 else "Served Chrome Releases not written (no matching v158 stable release or fetch failed)"
             )
@@ -2482,6 +2571,14 @@ def run_cursor_overlay_check(
     output_dir: Path,
     base_url: str,
 ) -> dict[str, Any]:
+    if sys.platform != "darwin":
+        return make_result(
+            "cursor_overlay",
+            "headed",
+            "not available",
+            "not checked on this platform (desktop screencapture is macOS-only)",
+            evidence={"platform": sys.platform, "skipped": True},
+        )
     port = pick_free_port()
     profile_dir = work_dir / "profile-cursor-overlay"
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -2726,6 +2823,17 @@ def launch_and_run_mode(
     ]
     if mode == "headless":
         cmd.insert(1, "--headless=new")
+    if sys.platform.startswith("linux"):
+        cmd.extend([
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+        ])
+        if mode == "headed" and not os.environ.get("DISPLAY"):
+            xvfb = shutil.which("xvfb-run")
+            if xvfb:
+                cmd = [xvfb, "-a", "-s", "-screen 0 1920x1080x24", *cmd]
 
     launch_info: dict[str, Any] = {"mode": mode, "launched": False, "port": port}
     proc = None
@@ -2783,17 +2891,30 @@ def launch_and_run_mode(
 
 def render_features_markdown(report: dict[str, Any]) -> str:
     meta = report.get("meta", {})
+    platform = meta.get("platform", sys.platform)
+    platform_titles = {
+        "darwin": "macOS",
+        "win32": "Windows",
+        "linux": "Linux",
+    }
+    title_plat = platform_titles.get(platform, platform)
     lines = [
-        "# Chromaphore macOS Feature Probe Report",
+        f"# Chromaphore {title_plat} Feature Probe Report",
         "",
         f"- **Run ID:** `{meta.get('run_id', '')}`",
         f"- **Artifact:** `{meta.get('artifact_name', '')}`",
         f"- **Timestamp (UTC):** `{meta.get('started_at', '')}`",
         f"- **Overall job status:** `{report.get('job_status', 'unknown')}`",
     ]
+    if platform != "darwin":
+        lines.append(f"- **Platform:** `{platform}`")
+    if meta.get("release"):
+        lines.append(f"- **Release:** `{meta.get('release')}`")
     pkg = report.get("package", {})
     if pkg.get("version"):
         lines.append(f"- **App:** `{pkg.get('bundle_id', '?')}` version `{pkg.get('version', '?')}`")
+    if meta.get("build_note"):
+        lines.extend(["", f"> **Note:** {meta['build_note']}"])
     if report.get("fatal_error"):
         lines.extend(["", f"> **Fatal error:** {report['fatal_error']}"])
 
@@ -2844,10 +2965,31 @@ def render_features_markdown(report: dict[str, Any]) -> str:
     if crashes:
         for item in crashes:
             lines.append(f"- `{item.get('file')}` ({item.get('bytes', '?')} bytes)")
+    elif platform != "darwin":
+        lines.append("Not checked on this platform (macOS DiagnosticReports only).")
     else:
         lines.append("None created during the run.")
     lines.append("")
     return "\n".join(lines)
+
+
+def _find_binary_in_dir(search_dir: Path) -> Path | None:
+    if sys.platform == "win32":
+        direct = search_dir / "chrome.exe"
+        if direct.is_file():
+            return direct
+        matches = sorted(search_dir.rglob("chrome.exe"), key=lambda p: len(p.parts))
+        return matches[0] if matches else None
+    # Linux: prefer chromaphore/chrome or chrome executable
+    for rel in (Path("chromaphore") / "chrome", Path("chrome")):
+        cand = search_dir / rel
+        if cand.is_file():
+            return cand
+    matches = sorted(
+        (p for p in search_dir.rglob("chrome") if p.is_file() and os.access(p, os.X_OK)),
+        key=lambda p: len(p.parts),
+    )
+    return matches[0] if matches else None
 
 
 def unpack_artifact(artifact_dir: Path, work_dir: Path) -> tuple[Path | None, dict[str, Any], str | None]:
@@ -2858,65 +3000,118 @@ def unpack_artifact(artifact_dir: Path, work_dir: Path) -> tuple[Path | None, di
     if enc_files:
         names = ", ".join(p.name for p in enc_files)
         return None, pkg, f"Encrypted artifact ({names}) is not supported."
-    archives = sorted(artifact_dir.glob("*.tar.xz"))
-    if len(archives) != 1:
-        return None, pkg, f"Expected exactly one .tar.xz in {artifact_dir}, found {[p.name for p in archives]}"
-    archive = archives[0]
-    pkg["archive"] = archive.name
+
+    if sys.platform == "darwin":
+        archives = sorted(artifact_dir.glob("*.tar.xz"))
+        if len(archives) != 1:
+            return None, pkg, f"Expected exactly one .tar.xz in {artifact_dir}, found {[p.name for p in archives]}"
+        archive = archives[0]
+        pkg["archive"] = archive.name
+
+        unpack_dir = work_dir / "unpacked"
+        unpack_dir.mkdir(parents=True, exist_ok=True)
+        log(f"Unpacking {archive.name}")
+        rc, out = run_cmd(["tar", "-xf", str(archive), "-C", str(unpack_dir)], timeout=300.0)
+        if rc != 0:
+            return None, pkg, f"Failed to unpack {archive.name}: {out}"
+
+        app_dir = unpack_dir / "Chromium.app"
+        if not app_dir.is_dir():
+            return None, pkg, f"Missing Chromium.app after unpacking {archive.name}"
+
+        run_cmd(["xattr", "-cr", str(app_dir)], timeout=60.0)
+
+        executable_name = "Chromium"
+        plist_path = app_dir / "Contents" / "Info.plist"
+        try:
+            with open(plist_path, "rb") as f:
+                plist_data = plistlib.load(f)
+            pkg["version"] = plist_data.get("CFBundleShortVersionString")
+            pkg["bundle_id"] = plist_data.get("CFBundleIdentifier")
+            executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
+        except Exception as exc:
+            pkg["plist_error"] = str(exc)
+
+        app_binary = app_dir / "Contents" / "MacOS" / executable_name
+        if not app_binary.is_file():
+            return None, pkg, f"App binary not found at {app_binary}"
+        return app_binary, pkg, None
+
+    # Windows / Linux: accept an already-unpacked directory or unpack a .zip / .tar.xz archive.
+    existing = _find_binary_in_dir(artifact_dir)
+    if existing is not None:
+        pkg["binary"] = str(existing)
+        return existing, pkg, None
 
     unpack_dir = work_dir / "unpacked"
     unpack_dir.mkdir(parents=True, exist_ok=True)
-    log(f"Unpacking {archive.name}")
-    rc, out = run_cmd(["tar", "-xf", str(archive), "-C", str(unpack_dir)], timeout=300.0)
-    if rc != 0:
-        return None, pkg, f"Failed to unpack {archive.name}: {out}"
+    if sys.platform == "win32":
+        zips = sorted(artifact_dir.glob("*.zip"))
+        if len(zips) != 1:
+            return None, pkg, f"Expected unpacked chrome.exe or one .zip in {artifact_dir}, found {[p.name for p in zips]}"
+        archive = zips[0]
+        pkg["archive"] = archive.name
+        log(f"Unpacking {archive.name}")
+        try:
+            with zipfile.ZipFile(archive, "r") as zf:
+                zf.extractall(unpack_dir)
+        except Exception as exc:
+            return None, pkg, f"Failed to unpack {archive.name}: {exc}"
+    else:
+        archives = sorted(artifact_dir.glob("*.tar.xz"))
+        if len(archives) != 1:
+            return None, pkg, f"Expected unpacked chrome or one .tar.xz in {artifact_dir}, found {[p.name for p in archives]}"
+        archive = archives[0]
+        pkg["archive"] = archive.name
+        log(f"Unpacking {archive.name}")
+        rc, out = run_cmd(["tar", "-xf", str(archive), "-C", str(unpack_dir)], timeout=300.0)
+        if rc != 0:
+            return None, pkg, f"Failed to unpack {archive.name}: {out}"
 
-    app_dir = unpack_dir / "Chromium.app"
-    if not app_dir.is_dir():
-        return None, pkg, f"Missing Chromium.app after unpacking {archive.name}"
-
-    run_cmd(["xattr", "-cr", str(app_dir)], timeout=60.0)
-
-    executable_name = "Chromium"
-    plist_path = app_dir / "Contents" / "Info.plist"
-    try:
-        with open(plist_path, "rb") as f:
-            plist_data = plistlib.load(f)
-        pkg["version"] = plist_data.get("CFBundleShortVersionString")
-        pkg["bundle_id"] = plist_data.get("CFBundleIdentifier")
-        executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
-    except Exception as exc:
-        pkg["plist_error"] = str(exc)
-
-    app_binary = app_dir / "Contents" / "MacOS" / executable_name
-    if not app_binary.is_file():
-        return None, pkg, f"App binary not found at {app_binary}"
+    app_binary = _find_binary_in_dir(unpack_dir)
+    if app_binary is None:
+        return None, pkg, f"Browser binary not found after unpacking {pkg.get('archive', artifact_dir)}"
+    pkg["binary"] = str(app_binary)
     return app_binary, pkg, None
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Feature probe for Chromaphore macOS arm64 artifact")
-    parser.add_argument("--artifact-dir", required=True, help="Directory with downloaded artifact files")
+    parser = argparse.ArgumentParser(description="Feature probe for Chromaphore builds")
+    parser.add_argument("--artifact-dir", default="", help="Directory with downloaded or unpacked artifact files")
+    parser.add_argument("--binary", default="", help="Direct path to browser executable (optional on Windows/Linux)")
     parser.add_argument("--output-dir", required=True, help="Directory for feature report, screenshots, and video")
     parser.add_argument("--run-id", default="", help="Source workflow run ID")
     parser.add_argument("--artifact-name", default="", help="Source artifact name")
+    parser.add_argument("--release", default="", help="Release tag (for baseline runs)")
+    parser.add_argument("--build-note", default="", help="Header note describing build scope differences")
     args = parser.parse_args()
 
-    artifact_dir = Path(args.artifact_dir).resolve()
+    if not args.artifact_dir and not args.binary:
+        parser.error("Either --artifact-dir or --binary is required.")
+
+    artifact_dir = Path(args.artifact_dir).resolve() if args.artifact_dir else None
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    diag_dir = Path.home() / "Library" / "Logs" / "DiagnosticReports"
-    diag_before = snapshot_diagnostic_reports(diag_dir)
+    diag_dir: Path | None = (
+        Path.home() / "Library" / "Logs" / "DiagnosticReports" if sys.platform == "darwin" else None
+    )
+    diag_before = snapshot_diagnostic_reports(diag_dir) if diag_dir is not None else {}
     start_wall = time.time()
 
+    meta: dict[str, Any] = {
+        "run_id": args.run_id,
+        "artifact_name": args.artifact_name,
+        "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "platform": sys.platform,
+    }
+    if args.release:
+        meta["release"] = args.release
+    if args.build_note:
+        meta["build_note"] = args.build_note
+
     report: dict[str, Any] = {
-        "meta": {
-            "run_id": args.run_id,
-            "artifact_name": args.artifact_name,
-            "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "platform": sys.platform,
-        },
+        "meta": meta,
         "job_status": "failed",
         "fatal_error": None,
         "package": {},
@@ -2931,7 +3126,15 @@ def main() -> int:
     exit_code = 1
 
     try:
-        app_binary, pkg, err = unpack_artifact(artifact_dir, work_dir)
+        if args.binary:
+            bin_path = Path(args.binary).resolve()
+            if not bin_path.is_file():
+                app_binary, pkg, err = None, {}, f"Browser binary not found: {bin_path}"
+            else:
+                app_binary, pkg, err = bin_path, {"binary": str(bin_path)}, None
+        else:
+            assert artifact_dir is not None
+            app_binary, pkg, err = unpack_artifact(artifact_dir, work_dir)
         report["package"] = pkg
         if err or app_binary is None:
             report["fatal_error"] = err or "Unable to locate app binary"
@@ -2975,10 +3178,11 @@ def main() -> int:
         server.server_close()
         tracker.stop_all()
 
-        crash_dest = output_dir / "crash-reports"
-        report["crash_reports"] = collect_new_crash_reports(
-            diag_dir, diag_before, start_wall, crash_dest
-        )
+        if diag_dir is not None:
+            crash_dest = output_dir / "crash-reports"
+            report["crash_reports"] = collect_new_crash_reports(
+                diag_dir, diag_before, start_wall, crash_dest
+            )
         report["meta"]["finished_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         json_path = output_dir / "features-report.json"

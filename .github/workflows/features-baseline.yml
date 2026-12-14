@@ -1,0 +1,177 @@
+name: Feature probe baseline (Windows & Linux releases)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release tag from nodriver-project/Chromaphore-Browser
+        required: false
+        default: v2.1.0
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Probe released Chromaphore on Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Download and unpack Windows release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inDir = Join-Path $env:RUNNER_TEMP 'release-in'
+          $unpackDir = Join-Path $env:RUNNER_TEMP 'release-unpacked'
+          New-Item -ItemType Directory -Force -Path $inDir, $unpackDir | Out-Null
+
+          gh release download $env:RELEASE -R nodriver-project/Chromaphore-Browser `
+            -p '*-windows-x64-portable.zip' -D $inDir
+
+          $zip = Get-ChildItem -Path $inDir -Filter '*-windows-x64-portable.zip' | Select-Object -First 1
+          if (-not $zip) {
+            throw "No *-windows-x64-portable.zip downloaded for release $env:RELEASE"
+          }
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            & 7z x $zip.FullName "-o$unpackDir" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          } else {
+            Expand-Archive -Path $zip.FullName -DestinationPath $unpackDir -Force
+          }
+
+      - name: Run feature probe (headless + headed)
+        shell: pwsh
+        env:
+          RELEASE: ${{ inputs.release }}
+          UNPACK_DIR: ${{ runner.temp }}\release-unpacked
+          FEATURES_OUT_DIR: ${{ runner.temp }}\features-out
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python "$env:GITHUB_WORKSPACE\.github\scripts\features.py" `
+            --artifact-dir "$env:UNPACK_DIR" `
+            --output-dir "$env:FEATURES_OUT_DIR" `
+            --run-id "$env:GITHUB_RUN_ID" `
+            --artifact-name "Chromaphore-$($env:RELEASE)-windows-x64" `
+            --release "$env:RELEASE" `
+            --build-note "Released Windows build (full product, including closed identity layer; Mac build under test has the 63 public patches only)."
+
+      - name: Append feature report to step summary
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          FEATURES_OUT_DIR: ${{ runner.temp }}\features-out
+        run: |
+          $md = Join-Path $env:FEATURES_OUT_DIR 'features-report.md'
+          if (Test-Path $md) {
+            Get-Content -Raw -Encoding UTF8 $md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          } else {
+            "features-report.md was not generated." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding UTF8
+          }
+
+      - name: Upload Windows feature report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: features-report-windows
+          path: ${{ runner.temp }}/features-out
+          retention-days: 10
+          if-no-files-found: warn
+
+  linux:
+    name: Probe released Chromaphore on Linux x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install runtime libraries and Xvfb
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth \
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
+            libcairo2 libcups2t64 libdbus-1-3 libdrm2 libexpat1 libgbm1 \
+            libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libudev1 libx11-6 \
+            libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
+            libxrandr2
+          sudo install -d -m 755 /etc/chromium/policies/managed
+          printf '{"CommandLineFlagSecurityWarningsEnabled":false}\n' | sudo tee /etc/chromium/policies/managed/chromaphore.json >/dev/null
+          sudo chmod 644 /etc/chromium/policies/managed/chromaphore.json
+
+      - name: Download and unpack Linux release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -euo pipefail
+          in_dir="$RUNNER_TEMP/release-in"
+          unpack_dir="$RUNNER_TEMP/release-unpacked"
+          mkdir -p "$in_dir" "$unpack_dir"
+
+          gh release download "$RELEASE" -R nodriver-project/Chromaphore-Browser \
+            -p '*-linux-x64.tar.xz' -D "$in_dir"
+
+          tarball="$(find "$in_dir" -maxdepth 1 -name '*-linux-x64.tar.xz' | head -n 1)"
+          if [ -z "$tarball" ]; then
+            echo "No *-linux-x64.tar.xz downloaded for release $RELEASE" >&2
+            exit 1
+          fi
+          tar -xJf "$tarball" -C "$unpack_dir"
+
+      - name: Run feature probe (headless + headed via Xvfb)
+        shell: bash
+        env:
+          RELEASE: ${{ inputs.release }}
+          UNPACK_DIR: ${{ runner.temp }}/release-unpacked
+          FEATURES_OUT_DIR: ${{ runner.temp }}/features-out
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/.github/scripts/features.py" \
+            --artifact-dir "$UNPACK_DIR" \
+            --output-dir "$FEATURES_OUT_DIR" \
+            --run-id "$GITHUB_RUN_ID" \
+            --artifact-name "Chromaphore-${RELEASE}-linux-x64" \
+            --release "$RELEASE" \
+            --build-note "Released Linux build (full product, including closed identity layer, presenting as Windows by design; Mac build under test has the 63 public patches only)."
+
+      - name: Append feature report to step summary
+        if: ${{ always() }}
+        shell: bash
+        env:
+          FEATURES_OUT_DIR: ${{ runner.temp }}/features-out
+        run: |
+          if [ -f "$FEATURES_OUT_DIR/features-report.md" ]; then
+            cat "$FEATURES_OUT_DIR/features-report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "features-report.md was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Linux feature report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: features-report-linux
+          path: ${{ runner.temp }}/features-out
+          retention-days: 10
+          if-no-files-found: warn

@@ -445,6 +445,8 @@ class ProcessTracker:
         }
         if os.name == "posix":
             kwargs["start_new_session"] = True
+        elif os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         proc = subprocess.Popen(cmd, **kwargs)
         self._entries.append((label, proc, log_file))
         log(f"Started {label} (PID {proc.pid})")
@@ -456,6 +458,13 @@ class ProcessTracker:
             try:
                 if os.name == "posix":
                     os.killpg(pid, signal.SIGTERM)
+                elif os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
                 else:
                     proc.terminate()
             except ProcessLookupError:
@@ -471,6 +480,13 @@ class ProcessTracker:
                 try:
                     if os.name == "posix":
                         os.killpg(pid, signal.SIGKILL)
+                    elif os.name == "nt":
+                        subprocess.run(
+                            ["taskkill", "/PID", str(pid), "/T", "/F"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
                     else:
                         proc.kill()
                 except ProcessLookupError:
