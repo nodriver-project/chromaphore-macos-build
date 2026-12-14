@@ -1066,7 +1066,9 @@ def test_pointer_input(cdp: CDPClient, session_id: str, mode: str, base_url: str
         time.sleep(0.15)
         path_events = eval_js(cdp, session_id, "window.__events") or []
         dom = _summarize_mouse_events(path_events)
-        ok = dom["mousemove_count"] >= 3 and dom["all_trusted"] and "click" in dom["click_order"]
+        # Six points at 250 Hz span about 20 ms, so the page sees them coalesced into two or three
+        # mousemove events (the released Windows and Linux builds give 3; headless Mac gives 2).
+        ok = dom["mousemove_count"] >= 2 and dom["all_trusted"] and "click" in dom["click_order"]
         summary = (
             f"mm={dom['mousemove_count']}, clicks={dom['click_order']}, trusted={dom['all_trusted']}, "
             f"screen!=client={dom['screen_differs_from_client']}"
@@ -2400,7 +2402,8 @@ def test_headless_identity(cdp: CDPClient, session_id: str, base_url: str) -> di
         dpr = data.get("devicePixelRatio", 0)
         looks_headless_default = (w == 800 and h == 600) or (ah == h and dpr == 1 and w <= 800)
         if sys.platform == "darwin":
-            looks_real_display = (w >= 1280 and h >= 720 and (ah < h or dpr >= 2))
+            # 1024 wide counts: GitHub's Mac runner is a virtual machine with a 1024x768 display.
+            looks_real_display = (w >= 1024 and h >= 720 and not looks_headless_default and (ah < h or dpr >= 2))
             good_verdict = "real-mac-like"
         else:
             looks_real_display = (w >= 1024 and h >= 720 and not looks_headless_default and (ah < h or dpr >= 2))
