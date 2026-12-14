@@ -1,0 +1,77 @@
+name: Smoke test Chromaphore (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run ID containing the packaged macOS arm64 artifact
+        required: true
+        type: string
+      artifact:
+        description: Artifact name to download from run_id (unencrypted series only)
+        required: false
+        default: chromaphore-macos-arm64-public
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  smoke:
+    name: Launch and smoke-test packaged Chromium.app
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Download packaged artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/artifact-in
+
+      - name: Run smoke test
+        id: smoke
+        shell: bash
+        env:
+          ARTIFACT_IN_DIR: ${{ runner.temp }}/artifact-in
+          SMOKE_OUT_DIR: ${{ runner.temp }}/smoke-out
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact }}
+        run: |
+          set -euo pipefail
+          python3 "$GITHUB_WORKSPACE/.github/scripts/smoke.py" \
+            --artifact-dir "$ARTIFACT_IN_DIR" \
+            --output-dir "$SMOKE_OUT_DIR" \
+            --run-id "$RUN_ID" \
+            --artifact-name "$ARTIFACT_NAME"
+
+      - name: Append smoke report to step summary
+        if: ${{ always() }}
+        shell: bash
+        env:
+          SMOKE_OUT_DIR: ${{ runner.temp }}/smoke-out
+        run: |
+          if [ -f "$SMOKE_OUT_DIR/smoke-report.md" ]; then
+            cat "$SMOKE_OUT_DIR/smoke-report.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "smoke-report.md was not generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload smoke report and screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-report
+          path: ${{ runner.temp }}/smoke-out
+          retention-days: 10
+          if-no-files-found: warn
