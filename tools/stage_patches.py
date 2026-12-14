@@ -206,6 +206,46 @@ def verify_roundtrip(openssl_bin: str, src: Path, enc: Path, key_path: Path) -> 
         raise RuntimeError(f"round-trip digest mismatch for {enc.name}")
 
 
+def canonical_patch_bytes(src: Path) -> bytes:
+    """The patch as git stores it.
+
+    A Windows checkout (core.autocrlf) gives the working copy CRLF line endings, and a patch
+    carrying those does not apply to Chromium's LF sources: the first series=all run failed at
+    its first private patch for exactly that reason. So read the committed blob when the file
+    is in a git repository, and refuse a file that differs from it by more than line endings.
+    """
+    raw = src.read_bytes()
+    blob = None
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(src.parent), "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        rel = src.resolve().relative_to(Path(top).resolve()).as_posix()
+        blob = subprocess.run(
+            ["git", "-C", top, "cat-file", "blob", f"HEAD:{rel}"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True,
+        ).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
+        blob = None
+    if blob is not None:
+        if blob != raw and blob != raw.replace(b"\r\n", b"\n"):
+            raise RuntimeError(
+                f"{src.name}: the working copy differs from the committed patch by more than line endings"
+            )
+        return blob
+    crlf = raw.count(b"\r\n")
+    if crlf and crlf == raw.count(b"\n"):
+        raise RuntimeError(
+            f"{src.name}: every line ends in CRLF and the file is not in git; stage from LF patches"
+        )
+    return raw
+
+
+def copy_canonical(src: Path, dst: Path) -> None:
+    dst.write_bytes(canonical_patch_bytes(src))
+
+
 def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
     if public_dir.exists():
         shutil.rmtree(public_dir)
@@ -215,7 +255,7 @@ def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
     for patch_file in sorted(source.glob("*.patch")):
         if patch_file.name in private_set:
             continue
-        shutil.copy2(patch_file, public_dir / patch_file.name)
+        copy_canonical(patch_file, public_dir / patch_file.name)
         count += 1
 
     # Note: build-fixes/ are committed directly in patches/build-fixes/ for all series.
@@ -225,7 +265,7 @@ def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
             dst_sub = public_dir / subdir
             dst_sub.mkdir(parents=True, exist_ok=True)
             for patch_file in sorted(src_sub.glob("*.patch")):
-                shutil.copy2(patch_file, dst_sub / patch_file.name)
+                copy_canonical(patch_file, dst_sub / patch_file.name)
                 count += 1
 
     # Copy curated ungoogled-chromium core/extra patches (skip windows/).
@@ -271,11 +311,13 @@ def stage_private(
 
     with temp_openssl_key_file(key) as key_path:
         for idx, name in enumerate(private_list, start=1):
-            src = source / name
             dst = private_dir / f"{idx:04d}.patch.enc"
-            encrypt_file(openssl_bin, src, dst, key_path)
-            if verify:
-                verify_roundtrip(openssl_bin, src, dst, key_path)
+            with tempfile.TemporaryDirectory() as plain_dir:
+                plain = Path(plain_dir) / "patch"
+                plain.write_bytes(canonical_patch_bytes(source / name))
+                encrypt_file(openssl_bin, plain, dst, key_path)
+                if verify:
+                    verify_roundtrip(openssl_bin, plain, dst, key_path)
 
     return len(private_list)
 
