@@ -1,0 +1,158 @@
+diff --git a/chrome/browser/headless/headless_mode_platform_mac.mm b/chrome/browser/headless/headless_mode_platform_mac.mm
+index 32d85d6..24c960d 100644
+--- a/chrome/browser/headless/headless_mode_platform_mac.mm
++++ b/chrome/browser/headless/headless_mode_platform_mac.mm
+@@ -6,11 +6,20 @@
+ 
+ #import <AppKit/AppKit.h>
+ #import <ApplicationServices/ApplicationServices.h>
++#import <CoreGraphics/CoreGraphics.h>
++
++#include <algorithm>
++#include <cmath>
++#include <string>
+ 
+ #include "base/check_deref.h"
+ #include "base/check_op.h"
+ #include "base/command_line.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/stringprintf.h"
++#include "chrome/common/chrome_switches.h"
+ #include "content/public/common/content_switches.h"
++#include "ui/gfx/switches.h"
+ 
+ namespace headless {
+ 
+@@ -23,14 +32,131 @@ void PreventDockIconAndMenu() {
+   TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
+ }
+ 
++// Mirrors headed macOS display metrics into --screen-info (which expects
++// physical pixels and pixel work-area insets) and starts maximized so headless
++// reports the machine's real screen, scale factor, available area and window
++// geometry instead of headless's 800x600 defaults. Falls back to a common
++// Retina MacBook display when no usable display is attached (e.g. over SSH).
++void ApplyHeadlessScreenParity(base::CommandLine& command_line) {
++  if (command_line.HasSwitch(::switches::kScreenInfo)) {
++    return;
++  }
++
++  double width_pt = 1440.0;
++  double height_pt = 900.0;
++  double left_pt = 0.0;
++  double top_pt = 25.0;
++  double right_pt = 0.0;
++  double bottom_pt = 70.0;
++  double scale = 2.0;
++  int color_depth = 24;
++  bool is_internal = true;
++
++  @autoreleasepool {
++    NSScreen* primary = NSScreen.screens.firstObject;
++    if (primary && primary.frame.size.width > 0 &&
++        primary.frame.size.height > 0) {
++      const NSRect frame = primary.frame;
++      const NSRect visible = primary.visibleFrame;
++      width_pt = frame.size.width;
++      height_pt = frame.size.height;
++      // AppKit has origin at bottom-left; --screen-info insets are measured
++      // inward from each screen edge.
++      left_pt = visible.origin.x - frame.origin.x;
++      bottom_pt = visible.origin.y - frame.origin.y;
++      right_pt = frame.size.width - left_pt - visible.size.width;
++      top_pt = frame.size.height - bottom_pt - visible.size.height;
++      if (std::isfinite(primary.backingScaleFactor) &&
++          primary.backingScaleFactor >= 0.5) {
++        scale = primary.backingScaleFactor;
++      } else {
++        scale = 1.0;
++      }
++      const CGDirectDisplayID display_id =
++          [primary.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
++      is_internal = (CGDisplayIsBuiltin(display_id) == YES);
++      color_depth =
++          primary.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.f
++              ? 30
++              : 24;
++    } else {
++      const CGDirectDisplayID main_id = CGMainDisplayID();
++      if (main_id != kCGNullDirectDisplay) {
++        const CGRect bounds = CGDisplayBounds(main_id);
++        if (bounds.size.width > 0 && bounds.size.height > 0) {
++          width_pt = bounds.size.width;
++          height_pt = bounds.size.height;
++          left_pt = 0.0;
++          top_pt = 25.0;
++          right_pt = 0.0;
++          bottom_pt = 70.0;
++          scale = 1.0;
++          if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(main_id)) {
++            const size_t pixel_width = CGDisplayModeGetPixelWidth(mode);
++            if (pixel_width > 0) {
++              const double mode_scale =
++                  static_cast<double>(pixel_width) / bounds.size.width;
++              if (std::isfinite(mode_scale) && mode_scale >= 0.5) {
++                scale = mode_scale;
++              }
++            }
++            CGDisplayModeRelease(mode);
++          }
++          is_internal = (CGDisplayIsBuiltin(main_id) == YES);
++          color_depth = 24;
++        }
++      }
++    }
++  }
++
++  if (command_line.HasSwitch("force-device-scale-factor")) {
++    double forced_scale = 0.0;
++    if (base::StringToDouble(
++            command_line.GetSwitchValueASCII("force-device-scale-factor"),
++            &forced_scale) &&
++        std::isfinite(forced_scale) && forced_scale >= 0.5) {
++      scale = forced_scale;
++    }
++  }
++
++  const int width_px =
++      std::max(1, static_cast<int>(std::lround(width_pt * scale)));
++  const int height_px =
++      std::max(1, static_cast<int>(std::lround(height_pt * scale)));
++  const int left_px =
++      std::clamp(static_cast<int>(std::lround(left_pt * scale)), 0, width_px);
++  const int top_px =
++      std::clamp(static_cast<int>(std::lround(top_pt * scale)), 0, height_px);
++  const int right_px = std::clamp(
++      static_cast<int>(std::lround(right_pt * scale)), 0, width_px - left_px);
++  const int bottom_px = std::clamp(
++      static_cast<int>(std::lround(bottom_pt * scale)), 0, height_px - top_px);
++
++  command_line.AppendSwitchASCII(
++      ::switches::kScreenInfo,
++      base::StringPrintf(
++          "{%dx%d workAreaLeft=%d workAreaTop=%d "
++          "workAreaRight=%d workAreaBottom=%d colorDepth=%d "
++          "devicePixelRatio=%s isInternal=%s}",
++          width_px, height_px, left_px, top_px, right_px, bottom_px,
++          color_depth, base::NumberToString(scale).c_str(),
++          is_internal ? "true" : "false"));
++
++  if (!command_line.HasSwitch(::switches::kWindowSize) &&
++      !command_line.HasSwitch(::switches::kWindowPosition)) {
++    command_line.AppendSwitch(::switches::kStartMaximized);
++  }
++}
++
+ }  // namespace
+ 
+ void InitializePlatform() {
+-  const base::CommandLine& command_line =
++  base::CommandLine& command_line =
+       CHECK_DEREF(base::CommandLine::ForCurrentProcess());
+ 
+   if (!command_line.HasSwitch(::switches::kProcessType)) {
+     PreventDockIconAndMenu();
++    ApplyHeadlessScreenParity(command_line);
+   }
+ }
+ 
