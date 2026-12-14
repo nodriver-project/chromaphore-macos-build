@@ -12,6 +12,11 @@ on:
         required: false
         default: chromaphore-macos-arm64-public
         type: string
+      resign:
+        description: Re-sign the app with this commit's sign_adhoc.sh before testing (tries a signing change without a re-package)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -39,6 +44,27 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/artifact-in
 
+      - name: Re-sign with this commit's signing script
+        if: ${{ inputs.resign }}
+        shell: bash
+        env:
+          ARTIFACT_IN_DIR: ${{ runner.temp }}/artifact-in
+        run: |
+          set -euo pipefail
+          cd "$ARTIFACT_IN_DIR"
+          tarball="$(ls *.tar.xz)"
+          mkdir work
+          tar -xJf "$tarball" -C work
+          app="$(find work -maxdepth 3 -name 'Chromium.app' -type d | head -1)"
+          drv="$(find work -maxdepth 3 -name chromedriver -type f | head -1)"
+          git clone --quiet --depth 1 --branch 158.0.8127.88-1.1 \
+            https://github.com/ungoogled-software/ungoogled-chromium-macos.git "$RUNNER_TEMP/ucm"
+          xattr -cr work || true
+          bash "$GITHUB_WORKSPACE/.github/scripts/sign_adhoc.sh" "$app" "$drv" "$RUNNER_TEMP/ucm/entitlements"
+          rm "$tarball"
+          (cd work && tar --options xz:compression-level=1 -cJf "../$tarball" *)
+          shasum -a 256 "$tarball" > SHA256SUMS.txt
+          rm -rf work
       - name: Run smoke test
         id: smoke
         shell: bash
