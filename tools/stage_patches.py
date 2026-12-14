@@ -150,6 +150,12 @@ def parse_private_exclude(exclude_file: Path) -> list[str]:
         )
     if len(private) != len(set(private)):
         raise RuntimeError(f"duplicate private patch entries in {exclude_file}")
+    for idx, entry in enumerate(private, start=1):
+        if "/" in entry or "\\" in entry:
+            raise RuntimeError(
+                f"private patch entry #{idx} in {exclude_file} contains a path separator; "
+                "sub-folder entries are not supported"
+            )
     return private
 
 
@@ -240,7 +246,7 @@ def verify_roundtrip(openssl_bin: str, src: Path, enc: Path, key_path: Path) -> 
         raise RuntimeError(f"round-trip digest mismatch for {enc.name}")
 
 
-def canonical_patch_bytes(src: Path) -> bytes:
+def canonical_patch_bytes(src: Path, label: str | None = None) -> bytes:
     """The patch as git stores it.
 
     A Windows checkout (core.autocrlf) gives the working copy CRLF line endings, and a patch
@@ -248,6 +254,7 @@ def canonical_patch_bytes(src: Path) -> bytes:
     its first private patch for exactly that reason. So read the committed blob when the file
     is in a git repository, and refuse a file that differs from it by more than line endings.
     """
+    what = label if label is not None else src.name
     raw = src.read_bytes()
     blob = None
     try:
@@ -265,19 +272,19 @@ def canonical_patch_bytes(src: Path) -> bytes:
     if blob is not None:
         if blob != raw and blob != raw.replace(b"\r\n", b"\n"):
             raise RuntimeError(
-                f"{src.name}: the working copy differs from the committed patch by more than line endings"
+                f"{what}: the working copy differs from the committed patch by more than line endings"
             )
         return blob
     crlf = raw.count(b"\r\n")
     if crlf and crlf == raw.count(b"\n"):
         raise RuntimeError(
-            f"{src.name}: every line ends in CRLF and the file is not in git; stage from LF patches"
+            f"{what}: every line ends in CRLF and the file is not in git; stage from LF patches"
         )
     return raw
 
 
-def copy_canonical(src: Path, dst: Path) -> None:
-    dst.write_bytes(canonical_patch_bytes(src))
+def copy_canonical(src: Path, dst: Path, label: str | None = None) -> None:
+    dst.write_bytes(canonical_patch_bytes(src, label=label))
 
 
 def ensure_clean_private_dir(private_dir: Path) -> None:
@@ -380,7 +387,11 @@ def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
     for patch_file in sorted(source.glob("*.patch")):
         if patch_file.name in private_set:
             continue
-        copy_canonical(patch_file, public_dir / patch_file.name)
+        copy_canonical(
+            patch_file,
+            public_dir / patch_file.name,
+            label=f"public patch {patch_file.name}",
+        )
         count += 1
 
     # Note: build-fixes/ are committed directly in patches/build-fixes/ for all series.
@@ -390,7 +401,13 @@ def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
             dst_sub = public_dir / subdir
             dst_sub.mkdir(parents=True, exist_ok=True)
             for patch_file in sorted(src_sub.glob("*.patch")):
-                copy_canonical(patch_file, dst_sub / patch_file.name)
+                if patch_file.name in private_set:
+                    continue
+                copy_canonical(
+                    patch_file,
+                    dst_sub / patch_file.name,
+                    label=f"public patch {subdir}/{patch_file.name}",
+                )
                 count += 1
 
     # Copy curated ungoogled-chromium core/extra patches (skip windows/).
@@ -437,7 +454,7 @@ def stage_private(
         for idx, name in enumerate(private_list, start=1):
             dst = private_dir / f"{idx:04d}.patch.enc"
             expected_names.add(dst.name)
-            data = canonical_patch_bytes(source / name)
+            data = canonical_patch_bytes(source / name, label=f"private patch #{idx}")
             if dst.is_file():
                 existing = decrypt_bytes(openssl_bin, dst, key_path)
                 if existing is not None and existing == data:

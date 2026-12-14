@@ -193,7 +193,6 @@ unpack_dir() {
 }
 
 _FIXUP_TMP_DIRS=()
-_FIXUP_TRAP_INSTALLED=0
 _PREV_EXIT_TRAP=""
 
 cleanup_fixup_tmps() {
@@ -216,17 +215,18 @@ _run_fixup_exit_trap() {
 }
 
 ensure_fixup_exit_trap() {
-  if [ "${_FIXUP_TRAP_INSTALLED:-0}" -eq 1 ]; then
-    return 0
-  fi
-  local existing
+  local existing current=""
   existing="$(trap -p EXIT || true)"
   if [ -n "$existing" ]; then
     eval "set -- $existing"
     if [ "$#" -ge 3 ] && [ "$2" = "--" ]; then
-      _PREV_EXIT_TRAP="$3"
+      current="$3"
     fi
   fi
+  if [ "$current" = "_run_fixup_exit_trap" ]; then
+    return 0
+  fi
+  _PREV_EXIT_TRAP="$current"
   trap '_run_fixup_exit_trap' EXIT
   if [ -z "$(trap -p INT || true)" ]; then
     trap 'exit 130' INT
@@ -234,7 +234,6 @@ ensure_fixup_exit_trap() {
   if [ -z "$(trap -p TERM || true)" ]; then
     trap 'exit 143' TERM
   fi
-  _FIXUP_TRAP_INSTALLED=1
 }
 
 hash_file_sha256() {
@@ -328,14 +327,18 @@ apply_fixups() {
   [ "$added" -eq 0 ] || log "Fixups: added $added binary files the patch tool had skipped"
 
   local active_shas="$fixup_tmp/active_shas"
+  local active_short_shas="$fixup_tmp/active_short_shas"
   local active_stamps="$fixup_tmp/active_stamps"
   local stamped_files="$fixup_tmp/stamped_files"
   local pending_touches="$fixup_tmp/pending_touches"
+  local tombstone_touches="$fixup_tmp/tombstone_touches"
   local new_marker="$fixup_tmp/marker.new"
   : > "$active_shas"
+  : > "$active_short_shas"
   : > "$active_stamps"
   : > "$stamped_files"
   : > "$pending_touches"
+  : > "$tombstone_touches"
   : > "$new_marker"
 
   local pub_shas=()
@@ -349,6 +352,7 @@ apply_fixups() {
     pub_shas+=("$full_sha")
     pub_stamps+=("$stamp")
     printf '%s\n' "$full_sha" >> "$active_shas"
+    printf '%s\n' "$sha" >> "$active_short_shas"
     printf '%s\n' "$stamp" >> "$active_stamps"
   done
 
@@ -375,6 +379,7 @@ apply_fixups() {
       priv_shas+=("$full_sha")
       priv_stamps+=("$stamp")
       printf '%s\n' "$full_sha" >> "$active_shas"
+      printf '%s\n' "$sha" >> "$active_short_shas"
       printf '%s\n' "$stamp" >> "$active_stamps"
     done
   fi
@@ -391,7 +396,7 @@ apply_fixups() {
     done < "$marker"
   fi
 
-  local s base stale_count=0
+  local s base tomb tomb_sha stale_count=0
   shopt -s nullglob
   local existing_stamps=("$stamp_dir"/*)
   shopt -u nullglob
@@ -400,29 +405,47 @@ apply_fixups() {
       *.files) continue ;;
     esac
     base="$(basename "$s")"
+    case "$base" in
+      removed.*)
+        tomb_sha="${base##*.}"
+        if grep -Fxq "$tomb_sha" "$active_short_shas" 2>/dev/null; then
+          rm -f "$s" "$s.files"
+        elif [ -f "$s.files" ] && [ -s "$s.files" ]; then
+          while IFS= read -r f; do
+            [ -n "$f" ] && printf '%s\t%s\n' "$s" "$f" >> "$tombstone_touches"
+          done < "$s.files"
+        else
+          rm -f "$s" "$s.files"
+        fi
+        continue
+        ;;
+    esac
     if ! grep -Fxq "$base" "$active_stamps" 2>/dev/null; then
-      if [ -f "$s.files" ]; then
+      if grep -Fxq "${base##*.}" "$active_short_shas" 2>/dev/null; then
+        rm -f "$s" "$s.files"
+      elif [ -f "$s.files" ] && [ -s "$s.files" ]; then
+        tomb="$stamp_dir/removed.$base"
+        mv -f "$s" "$tomb"
+        mv -f "$s.files" "$tomb.files"
+        if [ -n "$sink" ]; then
+          touch "$tomb" 2>>"$sink" || true
+        else
+          touch "$tomb" || true
+        fi
         while IFS= read -r f; do
-          if [ -n "$f" ] && [ -e "$SRC_DIR/$f" ]; then
-            if [ -n "$sink" ]; then
-              touch "$SRC_DIR/$f" 2>>"$sink" || true
-            else
-              touch "$SRC_DIR/$f" || true
-            fi
-            printf '%s\n' "$f" >> "$stamped_files"
-          fi
-        done < "$s.files"
+          [ -n "$f" ] && printf '%s\t%s\n' "$tomb" "$f" >> "$tombstone_touches"
+        done < "$tomb.files"
+      else
+        rm -f "$s" "$s.files"
       fi
-      rm -f "$s" "$s.files"
       stale_count=$((stale_count + 1))
     fi
   done
-  for s in "${existing_stamps[@]+"${existing_stamps[@]}"}"; do
-    case "$s" in
-      *.files)
-        [ -e "${s%.files}" ] || rm -f "$s"
-        ;;
-    esac
+  shopt -s nullglob
+  local existing_lists=("$stamp_dir"/*.files)
+  shopt -u nullglob
+  for s in "${existing_lists[@]+"${existing_lists[@]}"}"; do
+    [ -e "${s%.files}" ] || rm -f "$s"
   done
   [ "$stale_count" -eq 0 ] || log "Fixups: cleared $stale_count stale fixup stamp(s)"
 
@@ -533,6 +556,17 @@ apply_fixups() {
       printf '%s\n' "$ts_file" >> "$stamped_files"
     fi
   done < "$pending_touches"
+
+  while IFS=$'\t' read -r ts_stamp ts_file; do
+    [ -n "$ts_file" ] && [ -e "$SRC_DIR/$ts_file" ] || continue
+    if [ "$ts_stamp" -nt "$SRC_DIR/$ts_file" ]; then
+      if [ -n "$sink" ]; then
+        touch -r "$ts_stamp" "$SRC_DIR/$ts_file" 2>>"$sink" || true
+      else
+        touch -r "$ts_stamp" "$SRC_DIR/$ts_file" || true
+      fi
+    fi
+  done < "$tombstone_touches"
 
   if [ "$record_source" -eq 1 ]; then
     cp "$new_marker" "$marker"
