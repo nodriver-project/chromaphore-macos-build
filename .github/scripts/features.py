@@ -19,8 +19,11 @@ import datetime
 import hashlib
 import http.server
 import json
+import math
+import mmap
 import os
 import plistlib
+import select
 import shutil
 import socketserver
 import stat
@@ -1788,10 +1791,159 @@ def test_video_recording(
         return make_result("video_recording", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
-def _probe_frame_stream_ipc(shm_name: str, event_name: str) -> tuple[str | None, bool]:
-    """Reads the 4-byte magic from frame-stream shared memory and checks the event handle/FIFO."""
-    magic: str | None = None
-    event_ok = False
+FRAME_STREAM_MAGIC_INT = 0x4D52464E  # "NFRM" little-endian
+FRAME_STREAM_MAGIC_STR = "NFRM"
+FRAME_STREAM_VERSION = 1
+FRAME_STREAM_SECTION_HDR = struct.Struct("<IIIIQQ")  # 32 bytes
+FRAME_STREAM_SLOT_HDR = struct.Struct("<QIIIIq")     # 32 bytes
+
+
+def _expected_frame_stream_size(
+    slot_width: int,
+    slot_height: int,
+    max_width: int,
+    max_height: int,
+) -> tuple[int, int] | None:
+    """Mirrors DevToolsFrameStream::ApplyLimits() in devtools_frame_stream.cc."""
+    if slot_width <= 0 or slot_height <= 0:
+        return None
+    fit_w = min(max_width, slot_width) / float(slot_width)
+    fit_h = min(max_height, slot_height) / float(slot_height)
+    scale = min(1.0, fit_w, fit_h)
+    exp_w = max(1, int(math.floor(slot_width * scale)))
+    exp_h = max(1, int(math.floor(slot_height * scale)))
+    return exp_w, exp_h
+
+
+def _parse_frame_section_header(buf: bytes, total_size: int) -> tuple[dict[str, Any] | None, str | None]:
+    """Parses and validates the 32-byte SectionHeader prefix of a frame-stream mapping."""
+    if len(buf) < FRAME_STREAM_SECTION_HDR.size:
+        return None, f"section too small ({len(buf)}B)"
+    magic_int, version, slot_count, header_size, slot_bytes, latest = FRAME_STREAM_SECTION_HDR.unpack_from(buf, 0)
+    magic_str = buf[:4].decode("latin-1", errors="replace")
+    hdr = {
+        "magic": magic_str,
+        "magic_int": magic_int,
+        "version": version,
+        "slot_count": slot_count,
+        "header_size": header_size,
+        "slot_bytes": slot_bytes,
+        "latest": latest,
+    }
+    if magic_int != FRAME_STREAM_MAGIC_INT:
+        return hdr, f"unexpected magic {magic_str!r}"
+    if version != FRAME_STREAM_VERSION:
+        return hdr, f"unexpected version {version}"
+    min_hdr = FRAME_STREAM_SECTION_HDR.size + slot_count * FRAME_STREAM_SLOT_HDR.size
+    if not (1 <= slot_count <= 4) or header_size < min_hdr or slot_bytes <= 0:
+        return hdr, f"invalid layout (slots={slot_count}, header_size={header_size}, slot_bytes={slot_bytes})"
+    if total_size > 0 and header_size + slot_count * slot_bytes > total_size:
+        return hdr, f"layout exceeds section size ({header_size + slot_count * slot_bytes} > {total_size})"
+    return hdr, None
+
+
+def _read_latest_frame_from_reader(
+    read_slice: Any,
+    section_hdr: dict[str, Any],
+    *,
+    last_seq: int | None,
+    expected_size: tuple[int, int] | None,
+    max_width: int,
+    max_height: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Reads the latest complete frame (torn-read safe) using a `read_slice(offset, length)` callback."""
+    latest = struct.unpack_from("<Q", read_slice(24, 8), 0)[0]
+    if latest == 0:
+        return None, None
+    slot = int(latest & 3)
+    seq = int(latest >> 2)
+    if last_seq is not None and seq == last_seq:
+        return None, None
+    slot_count = int(section_hdr["slot_count"])
+    if slot >= slot_count or seq == 0 or (seq & 1) != 0:
+        return None, f"invalid latest field (slot={slot}, seq={seq})"
+
+    record_off = FRAME_STREAM_SECTION_HDR.size + slot * FRAME_STREAM_SLOT_HDR.size
+    slot_seq, width, height, stride, reserved, timestamp_us = FRAME_STREAM_SLOT_HDR.unpack_from(
+        read_slice(record_off, FRAME_STREAM_SLOT_HDR.size), 0
+    )
+    if slot_seq != seq:
+        return None, None  # slot is being rewritten; retry on next wake
+
+    slot_bytes = int(section_hdr["slot_bytes"])
+    header_size = int(section_hdr["header_size"])
+    if width <= 0 or height <= 0 or stride != width * 4 or stride * height > slot_bytes:
+        return None, f"invalid slot geometry ({width}x{height}, stride={stride}, slot_bytes={slot_bytes})"
+
+    pixel_off = header_size + slot * slot_bytes
+    pixel_len = stride * height
+    pixels = read_slice(pixel_off, pixel_len)
+
+    # Torn-read check: verify the browser did not start overwriting this slot during the copy.
+    slot_seq_after = struct.unpack_from("<Q", read_slice(record_off, 8), 0)[0]
+    if slot_seq_after != seq:
+        return None, None
+
+    nonzero_pixels = bool(pixels.lstrip(b"\x00"))
+    if expected_size is not None:
+        exp_w, exp_h = expected_size
+        size_ok = abs(width - exp_w) <= 2 and abs(height - exp_h) <= 2
+    else:
+        size_ok = 0 < width <= max_width and 0 < height <= max_height
+    seq_ok = (last_seq is None) or (seq > last_seq)
+
+    frame_info = {
+        "sequence": seq,
+        "slot": slot,
+        "width": width,
+        "height": height,
+        "stride": stride,
+        "reserved": reserved,
+        "timestamp_us": timestamp_us,
+        "pixel_bytes": pixel_len,
+        "nonzero_pixels": nonzero_pixels,
+        "size_ok": size_ok,
+        "seq_ok": seq_ok,
+        "received_at": time.monotonic(),
+    }
+    return frame_info, None
+
+
+def _collect_frame_stream_frames(
+    shm_name: str,
+    event_name: str,
+    shm_size: int,
+    *,
+    min_frames: int = 3,
+    target_frames: int = 5,
+    timeout_sec: float = 5.0,
+    expected_size: tuple[int, int] | None = None,
+    max_width: int = 640,
+    max_height: int = 360,
+) -> dict[str, Any]:
+    """Opens the frame-stream shared memory and notification channel like a real client and validates frames."""
+    result: dict[str, Any] = {
+        "magic": None,
+        "event_ok": False,
+        "header_valid": False,
+        "section_header": None,
+        "frame_count": 0,
+        "measured_fps": 0.0,
+        "first_frame": None,
+        "sequences": [],
+        "validation_errors": [],
+        "all_frames_valid": False,
+    }
+    if not shm_name:
+        result["validation_errors"].append("missing sharedMemoryName")
+        return result
+    if not event_name:
+        result["validation_errors"].append("missing frameEventName")
+        return result
+
+    frames: list[dict[str, Any]] = []
+    errors: list[str] = result["validation_errors"]
+
     if sys.platform == "win32":
         kernel32 = ctypes.windll.kernel32
         kernel32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
@@ -1802,66 +1954,295 @@ def _probe_frame_stream_ipc(shm_name: str, event_name: str) -> tuple[str | None,
         kernel32.UnmapViewOfFile.restype = ctypes.c_int
         kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
         kernel32.OpenEventW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_int
 
         FILE_MAP_READ = 0x0004
         SYNCHRONIZE = 0x00100000
+        WAIT_OBJECT_0 = 0x00000000
 
-        if shm_name:
-            h_map = kernel32.OpenFileMappingW(FILE_MAP_READ, 0, shm_name)
-            if h_map:
-                try:
-                    ptr = kernel32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 4)
-                    if ptr:
-                        try:
-                            magic = ctypes.string_at(ptr, 4).decode("latin-1", errors="replace")
-                        finally:
-                            kernel32.UnmapViewOfFile(ptr)
-                finally:
-                    kernel32.CloseHandle(h_map)
-        if event_name:
+        h_map = kernel32.OpenFileMappingW(FILE_MAP_READ, 0, shm_name)
+        if not h_map:
+            errors.append(f"OpenFileMappingW failed for {shm_name!r}")
+            return result
+        ptr = None
+        h_ev = None
+        try:
+            map_len = max(int(shm_size), FRAME_STREAM_SECTION_HDR.size)
+            ptr = kernel32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, map_len)
+            if not ptr:
+                errors.append("MapViewOfFile failed")
+                return result
             h_ev = kernel32.OpenEventW(SYNCHRONIZE, 0, event_name)
-            if h_ev:
-                event_ok = True
-                kernel32.CloseHandle(h_ev)
-        return magic, event_ok
+            if not h_ev:
+                errors.append(f"OpenEventW failed for {event_name!r}")
+                return result
+            result["event_ok"] = True
 
-    if shm_name:
+            def _read_win(offset: int, length: int) -> bytes:
+                return ctypes.string_at(ptr + offset, length)
+
+            hdr, hdr_err = _parse_frame_section_header(_read_win(0, FRAME_STREAM_SECTION_HDR.size), map_len)
+            result["section_header"] = hdr
+            result["magic"] = hdr["magic"] if hdr else None
+            if hdr_err or hdr is None:
+                errors.append(hdr_err or "invalid section header")
+                return result
+            result["header_valid"] = True
+
+            deadline = time.monotonic() + timeout_sec
+            last_seq: int | None = None
+            first_try = True
+            while time.monotonic() < deadline:
+                if not first_try:
+                    rem_ms = max(1, min(250, int((deadline - time.monotonic()) * 1000)))
+                    wait_rc = kernel32.WaitForSingleObject(h_ev, rem_ms)
+                    if wait_rc != WAIT_OBJECT_0:
+                        continue
+                first_try = False
+                frame_info, frame_err = _read_latest_frame_from_reader(
+                    _read_win,
+                    hdr,
+                    last_seq=last_seq,
+                    expected_size=expected_size,
+                    max_width=max_width,
+                    max_height=max_height,
+                )
+                if frame_err:
+                    errors.append(frame_err)
+                    continue
+                if frame_info is not None:
+                    frames.append(frame_info)
+                    last_seq = frame_info["sequence"]
+                    if len(frames) >= target_frames or (
+                        len(frames) >= min_frames and (frame_info["received_at"] - frames[0]["received_at"]) >= 0.4
+                    ):
+                        break
+        finally:
+            if h_ev:
+                kernel32.CloseHandle(h_ev)
+            if ptr:
+                kernel32.UnmapViewOfFile(ptr)
+            kernel32.CloseHandle(h_map)
+    else:
         shm_path = Path(shm_name)
         if not shm_path.is_file() and shm_name.startswith("/"):
             alt = Path("/dev/shm") / shm_name.lstrip("/")
             if alt.is_file():
                 shm_path = alt
-        if shm_path.is_file():
-            magic = shm_path.read_bytes()[:4].decode("latin-1", errors="replace")
-    if event_name and os.path.exists(event_name):
-        event_ok = stat.S_ISFIFO(os.stat(event_name).st_mode)
-    return magic, event_ok
+        if not shm_path.is_file():
+            errors.append(f"shared memory file missing: {shm_name!r}")
+            return result
+        if not os.path.exists(event_name) or not stat.S_ISFIFO(os.stat(event_name).st_mode):
+            errors.append(f"frame event FIFO missing or not a FIFO: {event_name!r}")
+            return result
+
+        shm_fd: int | None = None
+        fifo_fd: int | None = None
+        mm: mmap.mmap | None = None
+        try:
+            shm_fd = os.open(str(shm_path), os.O_RDONLY)
+            file_size = os.fstat(shm_fd).st_size
+            map_len = int(shm_size) if int(shm_size) > 0 else file_size
+            if map_len < FRAME_STREAM_SECTION_HDR.size or file_size < map_len:
+                errors.append(f"shared memory file too small (file={file_size}, expected={map_len})")
+                return result
+            mm = mmap.mmap(shm_fd, map_len, access=mmap.ACCESS_READ)
+            fifo_fd = os.open(event_name, os.O_RDONLY | os.O_NONBLOCK)
+            result["event_ok"] = True
+
+            def _read_posix(offset: int, length: int) -> bytes:
+                assert mm is not None
+                return mm[offset : offset + length]
+
+            hdr, hdr_err = _parse_frame_section_header(_read_posix(0, FRAME_STREAM_SECTION_HDR.size), map_len)
+            result["section_header"] = hdr
+            result["magic"] = hdr["magic"] if hdr else None
+            if hdr_err or hdr is None:
+                errors.append(hdr_err or "invalid section header")
+                return result
+            result["header_valid"] = True
+
+            deadline = time.monotonic() + timeout_sec
+            last_seq = None
+            first_try = True
+            while time.monotonic() < deadline:
+                if not first_try:
+                    rem = max(0.01, min(0.25, deadline - time.monotonic()))
+                    ready, _, _ = select.select([fifo_fd], [], [], rem)
+                    if not ready:
+                        continue
+                    # Drain all queued notification bytes from the FIFO.
+                    eof = False
+                    while True:
+                        try:
+                            chunk = os.read(fifo_fd, 4096)
+                            if not chunk:
+                                eof = True
+                                break
+                        except BlockingIOError:
+                            break
+                    if eof and len(frames) >= min_frames:
+                        break
+                first_try = False
+                frame_info, frame_err = _read_latest_frame_from_reader(
+                    _read_posix,
+                    hdr,
+                    last_seq=last_seq,
+                    expected_size=expected_size,
+                    max_width=max_width,
+                    max_height=max_height,
+                )
+                if frame_err:
+                    errors.append(frame_err)
+                    continue
+                if frame_info is not None:
+                    frames.append(frame_info)
+                    last_seq = frame_info["sequence"]
+                    if len(frames) >= target_frames or (
+                        len(frames) >= min_frames and (frame_info["received_at"] - frames[0]["received_at"]) >= 0.4
+                    ):
+                        break
+        finally:
+            if fifo_fd is not None:
+                os.close(fifo_fd)
+            if mm is not None:
+                mm.close()
+            if shm_fd is not None:
+                os.close(shm_fd)
+
+    result["frame_count"] = len(frames)
+    result["sequences"] = [f["sequence"] for f in frames]
+    if frames:
+        f0 = frames[0]
+        hdr0 = result["section_header"] or {}
+        result["first_frame"] = {
+            "magic": hdr0.get("magic"),
+            "version": hdr0.get("version"),
+            "slot_count": hdr0.get("slot_count"),
+            "header_size": hdr0.get("header_size"),
+            "slot_bytes": hdr0.get("slot_bytes"),
+            "slot": f0["slot"],
+            "sequence": f0["sequence"],
+            "width": f0["width"],
+            "height": f0["height"],
+            "stride": f0["stride"],
+            "timestamp_us": f0["timestamp_us"],
+            "nonzero_pixels": f0["nonzero_pixels"],
+        }
+    if len(frames) >= 2:
+        dt_us = frames[-1]["timestamp_us"] - frames[0]["timestamp_us"]
+        dt_sec = (dt_us / 1_000_000.0) if dt_us > 0 else (frames[-1]["received_at"] - frames[0]["received_at"])
+        if dt_sec > 0:
+            result["measured_fps"] = round((len(frames) - 1) / dt_sec, 1)
+
+    for idx, fr in enumerate(frames):
+        if not fr["seq_ok"]:
+            errors.append(f"frame[{idx}] sequence not increasing ({fr['sequence']})")
+        if not fr["size_ok"]:
+            errors.append(f"frame[{idx}] size {fr['width']}x{fr['height']} != expected {expected_size}")
+        if not fr["nonzero_pixels"]:
+            errors.append(f"frame[{idx}] pixel buffer is all zeros")
+
+    result["all_frames_valid"] = (
+        result["event_ok"]
+        and result["header_valid"]
+        and len(frames) >= min_frames
+        and all(fr["seq_ok"] and fr["size_ok"] and fr["nonzero_pixels"] for fr in frames)
+    )
+    return result
 
 
-def test_frame_stream(cdp: CDPClient, session_id: str, mode: str) -> dict[str, Any]:
+def test_frame_stream(
+    cdp: CDPClient,
+    session_id: str,
+    mode: str,
+    base_url: str | None = None,
+) -> dict[str, Any]:
     started = False
     try:
+        if base_url:
+            navigate_and_wait(cdp, session_id, f"{base_url}/video", timeout=20.0)
+            time.sleep(0.15)
+        page_viewport = None
+        try:
+            page_viewport = eval_js(
+                cdp,
+                session_id,
+                "({ innerWidth: window.innerWidth, innerHeight: window.innerHeight, "
+                "devicePixelRatio: window.devicePixelRatio })",
+                timeout=5.0,
+            )
+        except Exception:
+            page_viewport = None
+
+        max_w, max_h, max_fps = 640, 360, 15
         res = cdp.call(
             "Page.startFrameStream",
-            {"maxWidth": 640, "maxHeight": 360, "maxFps": 15},
+            {"maxWidth": max_w, "maxHeight": max_h, "maxFps": max_fps},
             session_id=session_id,
             timeout=15.0,
         )
         started = True
         shm_name = res.get("sharedMemoryName", "")
-        event_name = res.get("eventName", "")
-        magic, fifo_ok = _probe_frame_stream_ipc(shm_name, event_name)
+        event_name = res.get("frameEventName", "")
+        shm_size = int(res.get("sharedMemorySize") or 0)
+        slot_w = int(res.get("slotWidth") or 0)
+        slot_h = int(res.get("slotHeight") or 0)
+        expected_size = _expected_frame_stream_size(slot_w, slot_h, max_w, max_h)
+
+        probe = _collect_frame_stream_frames(
+            shm_name,
+            event_name,
+            shm_size,
+            min_frames=3,
+            target_frames=5,
+            timeout_sec=5.0,
+            expected_size=expected_size,
+            max_width=max_w,
+            max_height=max_h,
+        )
         cdp.call("Page.stopFrameStream", {}, session_id=session_id, timeout=10.0)
         started = False
-        ok = bool(shm_name) and magic == "NFRM" and (fifo_ok if sys.platform != "win32" else True)
+
+        ok = bool(shm_name) and bool(probe["all_frames_valid"])
+        first = probe.get("first_frame") or {}
+        if first:
+            first_desc = (
+                f"first={first.get('width')}x{first.get('height')} "
+                f"seq={first.get('sequence')} stride={first.get('stride')} "
+                f"ts={first.get('timestamp_us')} nonzero={first.get('nonzero_pixels')}"
+            )
+        else:
+            first_desc = "first=none"
+        summary = (
+            f"frames={probe['frame_count']}, fps={probe['measured_fps']}, "
+            f"magic={probe['magic']!r}, {first_desc}, event={probe['event_ok']}"
+        )
+        err_msg = None if ok else ("; ".join(probe["validation_errors"]) or f"received {probe['frame_count']} frames (<3)")
         return make_result(
             "frame_stream",
             mode,
             "works" if ok else "fails",
-            f"started shm={shm_name}, magic={magic!r}, fifo={fifo_ok}",
-            evidence={"start": res, "magic": magic, "event_name": event_name, "fifo_ok": fifo_ok},
+            summary,
+            evidence={
+                "start": res,
+                "magic": probe["magic"],
+                "event_name": event_name,
+                "event_ok": probe["event_ok"],
+                "fifo_ok": probe["event_ok"] if sys.platform != "win32" else False,
+                "page_viewport": page_viewport,
+                "expected_size": list(expected_size) if expected_size else None,
+                "section_header": probe["section_header"],
+                "frame_count": probe["frame_count"],
+                "measured_fps": probe["measured_fps"],
+                "first_frame": probe["first_frame"],
+                "sequences": probe["sequences"],
+                "validation_errors": probe["validation_errors"],
+            },
+            error=err_msg,
         )
     except Exception as exc:
         if started:
@@ -2462,20 +2843,49 @@ def test_canvas_text(cdp: CDPClient, session_id: str, mode: str, base_url: str) 
         return make_result("canvas_text_record", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
-def _detect_stable_version_platform(app_binary: Path | None) -> str | None:
+def _candidate_browser_binaries(app_binary: Path | None) -> list[Path]:
     if app_binary is None:
-        return None
+        return []
     if sys.platform == "darwin":
         frameworks_dir = app_binary.parent.parent / "Frameworks"
         candidates = list(frameworks_dir.rglob("Chromium Framework")) if frameworks_dir.is_dir() else []
         candidates = [p for p in candidates if p.is_file() and not p.is_symlink()]
         if not candidates:
             candidates = [app_binary]
-    elif sys.platform == "win32":
+        return candidates
+    if sys.platform == "win32":
         chrome_dll = app_binary.parent / "chrome.dll"
-        candidates = [p for p in (chrome_dll, app_binary) if p.is_file()]
-    else:
-        candidates = [app_binary] if app_binary.is_file() else []
+        return [p for p in (chrome_dll, app_binary) if p.is_file()]
+    return [app_binary] if app_binary.is_file() else []
+
+
+def _binary_has_switch(app_binary: Path | None, switch_name: str) -> bool | None:
+    """Checks whether a compiled switch string literal (e.g. 'fingerprint-seed') exists in the browser binary."""
+    candidates = _candidate_browser_binaries(app_binary)
+    if not candidates:
+        return None
+    needle = switch_name.encode("ascii") + b"\x00"
+    scanned = False
+    for binary in candidates:
+        try:
+            with binary.open("rb") as fh:
+                scanned = True
+                tail = b""
+                while True:
+                    chunk = fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    buf = tail + chunk
+                    if needle in buf:
+                        return True
+                    tail = buf[-128:]
+        except OSError:
+            continue
+    return False if scanned else None
+
+
+def _detect_stable_version_platform(app_binary: Path | None) -> str | None:
+    candidates = _candidate_browser_binaries(app_binary)
     prefix = b"versionhistory.googleapis.com/v1/chrome/platforms/"
     for binary in candidates:
         try:
@@ -2741,6 +3151,500 @@ def run_cursor_overlay_check(
 
 
 # ---------------------------------------------------------------------------
+# Private identity layer probe (no-seed, seeded, seeded+hostile, determinism)
+# ---------------------------------------------------------------------------
+
+IDENTITY_LAYER_SEED = "12345"
+IDENTITY_WINDOWS_FONTS = ("Segoe UI", "Calibri", "Consolas")
+IDENTITY_MAC_FONTS = ("Helvetica Neue", "SF Pro Text", "Menlo")
+IDENTITY_ALL_FONTS = IDENTITY_WINDOWS_FONTS + IDENTITY_MAC_FONTS
+
+# Switch names for GPU vendor/renderer and font bundle are NOT declared in
+# patches/public/0001-switch-resolver.patch or any other public patch, so we
+# do not guess them here. Extra switches can be passed via --hostile-switch.
+UNDECLARED_PUBLIC_HOSTILE_SWITCHES = (
+    "gpu_vendor",
+    "gpu_renderer",
+    "font_bundle",
+)
+
+IDENTITY_LAYER_JS = r"""
+(async () => {
+  async function sha256Hex(uint8) {
+    if (window.crypto && crypto.subtle && crypto.subtle.digest) {
+      const digest = await crypto.subtle.digest('SHA-256', uint8);
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+    // Deterministic FNV-1a fallback if crypto.subtle is unavailable.
+    let h1 = 0x811c9dc5;
+    let h2 = 0x811c9dc5;
+    for (let i = 0; i < uint8.length; i++) {
+      h1 ^= uint8[i];
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= uint8[uint8.length - 1 - i];
+      h2 = Math.imul(h2, 0x01000193) >>> 0;
+    }
+    return 'fnv-' + h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+  }
+
+  // 1. WebGL unmasked vendor & renderer + WebGL triangle readPixels hash
+  let webgl = { unmaskedVendor: null, unmaskedRenderer: null, vendor: null, renderer: null, contextType: null };
+  let webglCanvasHash = null;
+  let webglPixelsNonZero = false;
+  try {
+    const glCanvas = document.createElement('canvas');
+    glCanvas.width = 128;
+    glCanvas.height = 128;
+    let gl = glCanvas.getContext('webgl2', { preserveDrawingBuffer: true });
+    let ctxType = 'webgl2';
+    if (!gl) {
+      gl = glCanvas.getContext('webgl', { preserveDrawingBuffer: true });
+      ctxType = 'webgl';
+    }
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      webgl = {
+        unmaskedVendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : null,
+        unmaskedRenderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : null,
+        vendor: gl.getParameter(gl.VENDOR),
+        renderer: gl.getParameter(gl.RENDERER),
+        contextType: ctxType,
+      };
+      const vsSrc = `
+        attribute vec2 a_pos;
+        attribute vec3 a_col;
+        varying vec3 v_col;
+        void main() {
+          v_col = a_col;
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }
+      `;
+      const fsSrc = `
+        precision mediump float;
+        varying vec3 v_col;
+        void main() {
+          gl_FragColor = vec4(v_col, 1.0);
+        }
+      `;
+      const vs = gl.createShader(gl.VERTEX_SHADER);
+      gl.shaderSource(vs, vsSrc);
+      gl.compileShader(vs);
+      const fs = gl.createShader(gl.FRAGMENT_SHADER);
+      gl.shaderSource(fs, fsSrc);
+      gl.compileShader(fs);
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+      const verts = new Float32Array([
+         0.0,  0.75, 1.0, 0.2, 0.1,
+        -0.75, -0.65, 0.1, 0.9, 0.3,
+         0.75, -0.65, 0.2, 0.3, 1.0,
+      ]);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+      const posLoc = gl.getAttribLocation(prog, 'a_pos');
+      const colLoc = gl.getAttribLocation(prog, 'a_col');
+      gl.enableVertexAttribArray(posLoc);
+      gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(colLoc);
+      gl.vertexAttribPointer(colLoc, 3, gl.FLOAT, false, 20, 8);
+      gl.viewport(0, 0, 128, 128);
+      gl.clearColor(0.08, 0.12, 0.18, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.finish();
+      const pixels = new Uint8Array(128 * 128 * 4);
+      gl.readPixels(0, 0, 128, 128, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      for (let i = 0; i < pixels.length; i++) {
+        if (pixels[i] !== 0) { webglPixelsNonZero = true; break; }
+      }
+      webglCanvasHash = await sha256Hex(pixels);
+    }
+  } catch (e) {
+    webgl.error = String(e);
+  }
+
+  // 2. WebGPU adapter info
+  let webgpu = 'no adapter';
+  try {
+    if (navigator.gpu && navigator.gpu.requestAdapter) {
+      const adapter = await navigator.gpu.requestAdapter();
+      if (adapter) {
+        let info = adapter.info || null;
+        if (!info && typeof adapter.requestAdapterInfo === 'function') {
+          info = await adapter.requestAdapterInfo();
+        }
+        webgpu = {
+          vendor: info ? (info.vendor ?? '') : '',
+          architecture: info ? (info.architecture ?? '') : '',
+          device: info ? (info.device ?? '') : '',
+          description: info ? (info.description ?? '') : '',
+        };
+      }
+    }
+  } catch (e) {
+    webgpu = 'no adapter';
+  }
+
+  // 3. Hardware, screen, languages
+  const screenInfo = {
+    width: screen.width,
+    height: screen.height,
+    availWidth: screen.availWidth,
+    availHeight: screen.availHeight,
+    devicePixelRatio: window.devicePixelRatio,
+    colorDepth: screen.colorDepth,
+  };
+
+  // 4. Installed-font probes (width vs generic fallbacks)
+  const fontNames = ['Segoe UI', 'Calibri', 'Consolas', 'Helvetica Neue', 'SF Pro Text', 'Menlo'];
+  const fallbacks = ['monospace', 'sans-serif', 'serif'];
+  const probeText = 'mmmmmmmmmmlli1234567890WM@#&';
+  const fonts = {};
+  try {
+    const fCanvas = document.createElement('canvas');
+    const fCtx = fCanvas.getContext('2d');
+    const baseWidths = {};
+    for (const fb of fallbacks) {
+      fCtx.font = `72px ${fb}`;
+      baseWidths[fb] = fCtx.measureText(probeText).width;
+    }
+    for (const name of fontNames) {
+      const widths = {};
+      const deltas = {};
+      let installed = false;
+      for (const fb of fallbacks) {
+        fCtx.font = `72px "${name}", ${fb}`;
+        const w = fCtx.measureText(probeText).width;
+        const d = Number((w - baseWidths[fb]).toFixed(3));
+        widths[fb] = Number(w.toFixed(3));
+        deltas[fb] = d;
+        if (Math.abs(d) > 0.01) installed = true;
+      }
+      fonts[name] = { installed, widths, deltas };
+    }
+  } catch (e) {
+    fonts._error = String(e);
+  }
+
+  // 5. AudioContext sampleRate & baseLatency
+  let audio = { sampleRate: null, baseLatency: null };
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      const ac = new AC();
+      audio = {
+        sampleRate: ac.sampleRate ?? null,
+        baseLatency: ac.baseLatency ?? null,
+      };
+      await ac.close().catch(() => {});
+    }
+  } catch (e) {
+    audio = { sampleRate: null, baseLatency: null, error: String(e) };
+  }
+
+  // 6. 2D canvas text drawing hash
+  let canvas2dHash = null;
+  try {
+    const c2 = document.createElement('canvas');
+    c2.width = 300;
+    c2.height = 100;
+    const ctx = c2.getContext('2d');
+    const grad = ctx.createLinearGradient(0, 0, 300, 100);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(1, '#1e3a8a');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 300, 100);
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(250, 50, 26, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '18px sans-serif';
+    ctx.fillText('Chromaphore Identity 123 !@#', 14, 56);
+    const imgData = ctx.getImageData(0, 0, 300, 100).data;
+    canvas2dHash = await sha256Hex(new Uint8Array(imgData.buffer, imgData.byteOffset, imgData.byteLength));
+  } catch (e) {
+    canvas2dHash = null;
+  }
+
+  return {
+    href: location.href,
+    webgl,
+    webgpu,
+    hardwareConcurrency: navigator.hardwareConcurrency ?? null,
+    deviceMemory: navigator.deviceMemory ?? null,
+    screen: screenInfo,
+    fonts,
+    languages: Array.from(navigator.languages || []),
+    audio,
+    canvas2dHash,
+    webglCanvasHash,
+    webglPixelsNonZero,
+  };
+})()
+"""
+
+
+def evaluate_identity_layer_probe(
+    probe: dict[str, Any],
+    *,
+    platform: str = sys.platform,
+) -> tuple[bool, list[str], str]:
+    """Evaluates a private-identity probe dict; enforces no-Windows-leak rules on macOS."""
+    issues: list[str] = []
+    webgl = probe.get("webgl") or {}
+    renderer = str(webgl.get("unmaskedRenderer") or webgl.get("renderer") or "")
+    webgpu = probe.get("webgpu")
+    fonts = probe.get("fonts") or {}
+    detected_win_fonts = [
+        f for f in IDENTITY_WINDOWS_FONTS if isinstance(fonts.get(f), dict) and fonts[f].get("installed") is True
+    ]
+
+    if platform == "darwin":
+        r_low = renderer.lower()
+        has_apple = "apple" in r_low
+        if "direct3d" in r_low or "d3d11" in r_low:
+            issues.append(f"Windows WebGL renderer on Mac: {renderer!r}")
+        elif not has_apple and any(tok in r_low for tok in ("nvidia", "intel(r)", "amd")):
+            issues.append(f"Non-Apple Windows-flavoured WebGL renderer on Mac: {renderer!r}")
+
+        if isinstance(webgpu, dict):
+            arch_l = str(webgpu.get("architecture") or "").strip().lower()
+            vendor_l = str(webgpu.get("vendor") or "").strip().lower()
+            is_win_vendor = any(v in vendor_l for v in ("nvidia", "amd", "intel", "microsoft"))
+            is_apple_arch = (
+                "apple" in arch_l
+                or arch_l.startswith("metal")
+                or (vendor_l == "apple" and (arch_l == "" or arch_l.startswith("common")))
+            )
+            if is_win_vendor or (arch_l and not is_apple_arch):
+                issues.append(
+                    f"Non-Apple WebGPU adapter on Mac: vendor={webgpu.get('vendor')!r}, "
+                    f"architecture={webgpu.get('architecture')!r}"
+                )
+
+        if detected_win_fonts:
+            issues.append(f"Windows fonts detected on Mac: {detected_win_fonts}")
+
+    if isinstance(webgpu, dict):
+        gpu_desc = f"{webgpu.get('vendor') or '?'}/{webgpu.get('architecture') or '?'}"
+    else:
+        gpu_desc = str(webgpu)
+
+    scr = probe.get("screen") or {}
+    aud = probe.get("audio") or {}
+    h2d = str(probe.get("canvas2dHash") or "")[:12]
+    hwgl = str(probe.get("webglCanvasHash") or "")[:12]
+    summary = (
+        f"gl={renderer or 'none'}, webgpu={gpu_desc}, "
+        f"hw={probe.get('hardwareConcurrency')}c/{probe.get('deviceMemory')}GB, "
+        f"scr={scr.get('width')}x{scr.get('height')}@{scr.get('devicePixelRatio')}x, "
+        f"winFonts={detected_win_fonts}, lang={probe.get('languages')}, "
+        f"audio={aud.get('sampleRate')}Hz/{aud.get('baseLatency')}, "
+        f"c2d={h2d or 'none'}, wgl={hwgl or 'none'}"
+    )
+    return len(issues) == 0, issues, summary
+
+
+def evaluate_canvas_determinism(
+    no_seed: dict[str, Any] | None,
+    seeded_1: dict[str, Any] | None,
+    seeded_2: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Computes informational canvas-hash comparisons (not pass/fail)."""
+    def _pair(a: dict[str, Any] | None, b: dict[str, Any] | None, key: str) -> bool | None:
+        if not a or not b:
+            return None
+        va, vb = a.get(key), b.get(key)
+        if not va or not vb:
+            return None
+        return va == vb
+
+    same_2d_vs_noseed = _pair(no_seed, seeded_1, "canvas2dHash")
+    same_wgl_vs_noseed = _pair(no_seed, seeded_1, "webglCanvasHash")
+    same_2d_seeded = _pair(seeded_1, seeded_2, "canvas2dHash")
+    same_wgl_seeded = _pair(seeded_1, seeded_2, "webglCanvasHash")
+
+    diff_2d = (not same_2d_vs_noseed) if same_2d_vs_noseed is not None else None
+    diff_wgl = (not same_wgl_vs_noseed) if same_wgl_vs_noseed is not None else None
+
+    summary = (
+        f"noSeed!=seeded: 2d={diff_2d}, webgl={diff_wgl}; "
+        f"sameSeedMatch: 2d={same_2d_seeded}, webgl={same_wgl_seeded} (info)"
+    )
+    return make_result(
+        "identity_canvas_determinism",
+        "headless",
+        "works",
+        summary,
+        evidence={
+            "informational": True,
+            "seed": IDENTITY_LAYER_SEED,
+            "no_seed_vs_seeded_2d_differs": diff_2d,
+            "no_seed_vs_seeded_webgl_differs": diff_wgl,
+            "same_seed_2d_matches": same_2d_seeded,
+            "same_seed_webgl_matches": same_wgl_seeded,
+            "hashes": {
+                "no_seed": {
+                    "canvas2dHash": (no_seed or {}).get("canvas2dHash"),
+                    "webglCanvasHash": (no_seed or {}).get("webglCanvasHash"),
+                },
+                "seeded_1": {
+                    "canvas2dHash": (seeded_1 or {}).get("canvas2dHash"),
+                    "webglCanvasHash": (seeded_1 or {}).get("webglCanvasHash"),
+                },
+                "seeded_2": {
+                    "canvas2dHash": (seeded_2 or {}).get("canvas2dHash"),
+                    "webglCanvasHash": (seeded_2 or {}).get("webglCanvasHash"),
+                },
+            },
+        },
+    )
+
+
+def _launch_identity_probe(
+    app_binary: Path,
+    tracker: ProcessTracker,
+    work_dir: Path,
+    label: str,
+    extra_switches: list[str],
+    *,
+    url: str = "https://example.com",
+) -> tuple[dict[str, Any] | None, str | None]:
+    port = pick_free_port()
+    profile_dir = work_dir / f"profile-{label}"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    log_path = work_dir / f"{label}.log"
+
+    cmd = [
+        str(app_binary),
+        "--headless=new",
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir}",
+        "--no-first-run",
+        *extra_switches,
+    ]
+    if sys.platform.startswith("linux"):
+        cmd.extend([
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+        ])
+
+    proc = None
+    cdp: CDPClient | None = None
+    try:
+        proc = tracker.start(f"chromium-{label}", cmd, log_path)
+        version_info, err, _ = wait_for_json_version(port, proc, timeout=45.0)
+        if version_info is None:
+            return None, f"launch failed: {err}"
+        cdp = CDPClient(version_info["webSocketDebuggerUrl"], timeout=20.0)
+        _, session_id = attach_page_session(cdp)
+        navigate_and_wait(cdp, session_id, url, timeout=25.0)
+        data = eval_js(cdp, session_id, IDENTITY_LAYER_JS, await_promise=True, timeout=25.0)
+        if not isinstance(data, dict):
+            return None, f"unexpected probe result: {data!r}"
+        return data, None
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        if cdp is not None:
+            cdp.close()
+        if proc is not None:
+            tracker.stop(proc)
+
+
+def run_identity_layer_checks(
+    app_binary: Path,
+    tracker: ProcessTracker,
+    work_dir: Path,
+    *,
+    hostile_switches: list[str] | None = None,
+    url: str = "https://example.com",
+) -> list[dict[str, Any]]:
+    """Launches the browser no-seed, seeded (x2 for determinism), and seeded+hostile on https://example.com."""
+    results: list[dict[str, Any]] = []
+    extra_hostile = list(hostile_switches or [])
+
+    configs: list[tuple[str, str, list[str], dict[str, Any]]] = [
+        ("identity_no_seed", "id-no-seed", [], {}),
+        ("identity_seeded", "id-seeded-1", [f"--fingerprint-seed={IDENTITY_LAYER_SEED}"], {}),
+        (
+            "identity_seeded_hostile",
+            "id-seeded-hostile",
+            [f"--fingerprint-seed={IDENTITY_LAYER_SEED}", *extra_hostile],
+            {
+                "undeclared_public_switches": list(UNDECLARED_PUBLIC_HOSTILE_SWITCHES),
+                "note": (
+                    "GPU vendor/renderer and font-bundle switches are not declared in "
+                    "patches/public/0001-switch-resolver.patch or other public patches, so none were guessed."
+                ),
+            },
+        ),
+    ]
+
+    probes: dict[str, dict[str, Any] | None] = {}
+    for feature_name, label, switches, extra_ev in configs:
+        log(f"Running {feature_name} ({switches or 'no fingerprint switch'})")
+        probe, err = _launch_identity_probe(app_binary, tracker, work_dir, label, switches, url=url)
+        probes[feature_name] = probe
+        if err or probe is None:
+            results.append(
+                make_result(
+                    feature_name,
+                    "headless",
+                    "fails",
+                    f"probe failed: {err}",
+                    evidence={"switches": switches, **extra_ev},
+                    error=err,
+                )
+            )
+            continue
+        ok, issues, summary = evaluate_identity_layer_probe(probe, platform=sys.platform)
+        if feature_name == "identity_seeded_hostile" and not extra_hostile:
+            summary += " [no public GPU/font switches declared]"
+        results.append(
+            make_result(
+                feature_name,
+                "headless",
+                "works" if ok else "fails",
+                summary,
+                evidence={
+                    "switches": switches,
+                    "probe": probe,
+                    "issues": issues,
+                    **extra_ev,
+                },
+                error="; ".join(issues) if issues else None,
+            )
+        )
+
+    # Second launch with the same seed to check canvas hash determinism.
+    log(f"Running identity_seeded repeat (--fingerprint-seed={IDENTITY_LAYER_SEED}) for canvas determinism")
+    seeded_2, _ = _launch_identity_probe(
+        app_binary,
+        tracker,
+        work_dir,
+        "id-seeded-2",
+        [f"--fingerprint-seed={IDENTITY_LAYER_SEED}"],
+        url=url,
+    )
+    results.append(
+        evaluate_canvas_determinism(
+            probes.get("identity_no_seed"),
+            probes.get("identity_seeded"),
+            seeded_2,
+        )
+    )
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Suite runner (callable directly against a live browser or a local stub)
 # ---------------------------------------------------------------------------
 
@@ -2768,7 +3672,7 @@ def run_mode_suite(
     results.append(test_agent_snapshot(cdp, session_id, mode, base_url, output_dir))
     results.append(test_recording(cdp, session_id, mode, base_url, work_dir))
     results.append(test_video_recording(cdp, target_id, session_id, mode, base_url, output_dir))
-    results.append(test_frame_stream(cdp, session_id, mode))
+    results.append(test_frame_stream(cdp, session_id, mode, base_url))
     results.append(test_agent_fetch(cdp, mode, base_url, output_dir, browser_pid))
     if mode == "headless":
         results.append(test_headless_identity(cdp, session_id, base_url))
@@ -2913,6 +3817,13 @@ def render_features_markdown(report: dict[str, Any]) -> str:
     pkg = report.get("package", {})
     if pkg.get("version"):
         lines.append(f"- **App:** `{pkg.get('bundle_id', '?')}` version `{pkg.get('version', '?')}`")
+    if meta.get("knows_fingerprint_seed") is False:
+        lines.append(
+            "- **Identity layer:** browser does not know `--fingerprint-seed` "
+            "(public-commits build; identity rows verify native values)"
+        )
+    elif meta.get("knows_fingerprint_seed") is True:
+        lines.append("- **Identity layer:** browser recognizes `--fingerprint-seed`")
     if meta.get("build_note"):
         lines.extend(["", f"> **Note:** {meta['build_note']}"])
     if report.get("fatal_error"):
@@ -3084,6 +3995,12 @@ def main() -> int:
     parser.add_argument("--artifact-name", default="", help="Source artifact name")
     parser.add_argument("--release", default="", help="Release tag (for baseline runs)")
     parser.add_argument("--build-note", default="", help="Header note describing build scope differences")
+    parser.add_argument(
+        "--hostile-switch",
+        action="append",
+        default=[],
+        help="Optional extra hostile switch for the identity_seeded_hostile launch (repeatable)",
+    )
     args = parser.parse_args()
 
     if not args.artifact_dir and not args.binary:
@@ -3143,6 +4060,10 @@ def main() -> int:
 
         log(f"Local test server listening at {base_url}")
 
+        knows_seed = _binary_has_switch(app_binary, "fingerprint-seed")
+        report["meta"]["knows_fingerprint_seed"] = knows_seed
+        log(f"Binary knows --fingerprint-seed: {knows_seed}")
+
         # 1. Headless feature suite
         log("Starting headless feature suite")
         hl_ok, hl_info, hl_results = launch_and_run_mode(
@@ -3163,6 +4084,17 @@ def main() -> int:
         log("Starting headed cursor-overlay check (--show-cdp-cursor)")
         report["results"].append(
             run_cursor_overlay_check(app_binary, tracker, work_dir, output_dir, base_url)
+        )
+
+        # 4. Private identity layer checks (no-seed, seeded, seeded+hostile, determinism)
+        log("Starting private identity layer checks")
+        report["results"].extend(
+            run_identity_layer_checks(
+                app_binary,
+                tracker,
+                work_dir,
+                hostile_switches=args.hostile_switch,
+            )
         )
 
         if hl_ok or hd_ok:
