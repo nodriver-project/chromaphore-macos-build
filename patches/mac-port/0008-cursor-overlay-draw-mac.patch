@@ -1,0 +1,253 @@
+diff --git a/content/browser/devtools/cdp_cursor_overlay.cc b/content/browser/devtools/cdp_cursor_overlay.cc
+index f0e3904..d2dfae9 100644
+--- a/content/browser/devtools/cdp_cursor_overlay.cc
++++ b/content/browser/devtools/cdp_cursor_overlay.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/numerics/safe_conversions.h"
++#include "build/build_config.h"
+ #include "components/browser/browser_switches.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+@@ -160,12 +161,12 @@ CdpCursorOverlay* CdpCursorOverlay::ForRecording(WebContents* web_contents) {
+ CdpCursorOverlay::CdpCursorOverlay(WebContents* web_contents)
+     : WebContentsObserver(web_contents),
+       WebContentsUserData<CdpCursorOverlay>(*web_contents),
+-#if defined(USE_AURA)
++#if defined(USE_AURA) || BUILDFLAG(IS_MAC)
+       draws_on_window_(base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kShowCdpCursor)) {}
+ #else
+-      // Without Aura (macOS) there is no window layer to draw on yet: the
+-      // overlay tracks the pointer for recordings and frame streams only.
++      // Without Aura or macOS BrowserCompositorMac there is no window layer
++      // to draw on: the overlay tracks the pointer for recordings only.
+       draws_on_window_(false) {}
+ #endif
+ 
+@@ -190,6 +191,12 @@ void CdpCursorOverlay::Follow() {
+     return;  // nowhere to draw yet, or drawing there already
+   }
+   AttachTo(widget_host, window);
++#elif BUILDFLAG(IS_MAC)
++  ui::Layer* layer = view->GetBrowserCompositorLayer();
++  if (!layer || layer == attached_layer_) {
++    return;  // nowhere to draw yet, or drawing there already
++  }
++  AttachTo(widget_host, layer);
+ #else
+   // The tab's input router is what the overlay follows here; one router
+   // serves the tab for its whole life, so attach to it once.
+@@ -226,8 +233,13 @@ base::CallbackListSubscription CdpCursorOverlay::AddChangedCallback(
+   return changed_callbacks_.Add(std::move(callback));
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
++                                ui::Layer* parent_layer) {
++#else
+ void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
+                                 aura::Window* window) {
++#endif
+   Detach();
+ 
+   // The router sees every mouse event, including ones routed into OOPIFs.
+@@ -238,9 +250,15 @@ void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
+     }
+   }
+ 
++#if defined(USE_AURA) || BUILDFLAG(IS_MAC)
+ #if defined(USE_AURA)
+   attached_window_ = window;
+   window->AddObserver(this);
++  ui::Layer* parent_layer = window->layer();
++#elif BUILDFLAG(IS_MAC)
++  attached_layer_ = parent_layer;
++  parent_layer->AddObserver(this);
++#endif
+ 
+   // Without --show-cdp-cursor the overlay only tracks the pointer, for a
+   // recording; nothing shows on the window.
+@@ -267,11 +285,14 @@ void CdpCursorOverlay::AttachTo(RenderWidgetHostImpl* widget_host,
+   click_layer_->SetName("CdpCursorClickRipple");
+ 
+   // Above the page content.
+-  window->layer()->Add(cursor_layer_.get());
+-  window->layer()->StackAtTop(cursor_layer_.get());
+-  window->layer()->Add(click_layer_.get());
+-  window->layer()->StackAtTop(click_layer_.get());
+-#endif  // defined(USE_AURA)
++  parent_layer->Add(cursor_layer_.get());
++  parent_layer->StackAtTop(cursor_layer_.get());
++  parent_layer->Add(click_layer_.get());
++  parent_layer->StackAtTop(click_layer_.get());
++#if BUILDFLAG(IS_MAC)
++  cursor_layer_->SchedulePaint(gfx::Rect(cursor_layer_->size()));
++#endif
++#endif  // defined(USE_AURA) || BUILDFLAG(IS_MAC)
+ }
+ 
+ void CdpCursorOverlay::Detach() {
+@@ -294,6 +315,17 @@ void CdpCursorOverlay::Detach() {
+     }
+     attached_window_ = nullptr;
+   }
++#elif BUILDFLAG(IS_MAC)
++  if (attached_layer_) {
++    attached_layer_->RemoveObserver(this);
++    if (cursor_layer_ && cursor_layer_->parent()) {
++      cursor_layer_->parent()->Remove(cursor_layer_.get());
++    }
++    if (click_layer_ && click_layer_->parent()) {
++      click_layer_->parent()->Remove(click_layer_.get());
++    }
++    attached_layer_ = nullptr;
++  }
+ #endif
+ 
+   cursor_layer_.reset();
+@@ -320,6 +352,10 @@ void CdpCursorOverlay::OnMouseEventRouted(const blink::WebMouseEvent& event) {
+ void CdpCursorOverlay::OnWindowDestroying(aura::Window* window) {
+   Detach();
+ }
++#elif BUILDFLAG(IS_MAC)
++void CdpCursorOverlay::LayerDestroyed(ui::Layer* layer) {
++  Detach();
++}
+ #endif
+ 
+ void CdpCursorOverlay::MoveCursorTo(float dip_x, float dip_y) {
+diff --git a/content/browser/devtools/cdp_cursor_overlay.h b/content/browser/devtools/cdp_cursor_overlay.h
+index a388602..2971927 100644
+--- a/content/browser/devtools/cdp_cursor_overlay.h
++++ b/content/browser/devtools/cdp_cursor_overlay.h
+@@ -14,12 +14,15 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/timer/timer.h"
++#include "build/build_config.h"
+ #include "components/input/render_widget_host_input_event_router.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "content/public/browser/web_contents_user_data.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #if defined(USE_AURA)
+ #include "ui/aura/window_observer.h"
++#elif BUILDFLAG(IS_MAC)
++#include "ui/compositor/layer_observer.h"
+ #endif
+ #include "ui/compositor/layer_delegate.h"
+ #include "ui/gfx/geometry/point_f.h"
+@@ -61,6 +64,8 @@ class CdpCursorOverlay
+       public WebContentsUserData<CdpCursorOverlay>,
+ #if defined(USE_AURA)
+       public aura::WindowObserver,
++#elif BUILDFLAG(IS_MAC)
++      public ui::LayerObserver,
+ #endif
+       public input::RenderWidgetHostInputEventRouter::MouseEventRouteObserver {
+  public:
+@@ -129,6 +134,9 @@ class CdpCursorOverlay
+   // aura::WindowObserver:
+ #if defined(USE_AURA)
+   void OnWindowDestroying(aura::Window* window) override;
++#elif BUILDFLAG(IS_MAC)
++  // ui::LayerObserver:
++  void LayerDestroyed(ui::Layer* layer) override;
+ #endif
+ 
+  private:
+@@ -138,7 +146,11 @@ class CdpCursorOverlay
+ 
+   explicit CdpCursorOverlay(WebContents* web_contents);
+ 
++#if BUILDFLAG(IS_MAC)
++  void AttachTo(RenderWidgetHostImpl* widget_host, ui::Layer* parent_layer);
++#else
+   void AttachTo(RenderWidgetHostImpl* widget_host, aura::Window* window);
++#endif
+   void Detach();
+ 
+   void MoveCursorTo(float dip_x, float dip_y);
+@@ -156,7 +168,11 @@ class CdpCursorOverlay
+   // Weak, not raw: the router belongs to the tab's WebContents, which can be
+   // destroyed before this overlay is detached.
+   base::WeakPtr<input::RenderWidgetHostInputEventRouter> router_;
++#if BUILDFLAG(IS_MAC)
++  raw_ptr<ui::Layer> attached_layer_ = nullptr;
++#else
+   raw_ptr<aura::Window> attached_window_ = nullptr;
++#endif
+ 
+   gfx::PointF current_pos_;
+   bool is_clicking_ = false;
+diff --git a/content/browser/renderer_host/render_widget_host_view_base.cc b/content/browser/renderer_host/render_widget_host_view_base.cc
+index bf83513..49857aa 100644
+--- a/content/browser/renderer_host/render_widget_host_view_base.cc
++++ b/content/browser/renderer_host/render_widget_host_view_base.cc
+@@ -1152,6 +1152,12 @@ ui::Compositor* RenderWidgetHostViewBase::GetCompositor() {
+   return nullptr;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++ui::Layer* RenderWidgetHostViewBase::GetBrowserCompositorLayer() {
++  return nullptr;
++}
++#endif
++
+ ui::mojom::VirtualKeyboardMode
+ RenderWidgetHostViewBase::GetVirtualKeyboardMode() {
+   // Only platforms supporting these APIs will implement this.
+diff --git a/content/browser/renderer_host/render_widget_host_view_base.h b/content/browser/renderer_host/render_widget_host_view_base.h
+index 7f61d2a..6827809 100644
+--- a/content/browser/renderer_host/render_widget_host_view_base.h
++++ b/content/browser/renderer_host/render_widget_host_view_base.h
+@@ -71,6 +71,9 @@ namespace ui {
+ class Compositor;
+ class Cursor;
+ class LatencyInfo;
++#if BUILDFLAG(IS_MAC)
++class Layer;
++#endif
+ enum class DomCode : uint32_t;
+ }  // namespace ui
+ 
+@@ -617,6 +620,9 @@ class CONTENT_EXPORT RenderWidgetHostViewBase
+   void SetTooltipObserverForTesting(TooltipObserver* observer);
+ 
+   virtual ui::Compositor* GetCompositor();
++#if BUILDFLAG(IS_MAC)
++  virtual ui::Layer* GetBrowserCompositorLayer();
++#endif
+ 
+   virtual void EnterFullscreenMode(
+       const blink::mojom::FullscreenOptions& options) {}
+diff --git a/content/browser/renderer_host/render_widget_host_view_mac.h b/content/browser/renderer_host/render_widget_host_view_mac.h
+index b971a0b..554a79f 100644
+--- a/content/browser/renderer_host/render_widget_host_view_mac.h
++++ b/content/browser/renderer_host/render_widget_host_view_mac.h
+@@ -131,6 +131,7 @@ class CONTENT_EXPORT RenderWidgetHostViewMac
+ 
+   // RenderWidgetHostViewBase implementation.
+   ui::Compositor* GetCompositor() override;
++  ui::Layer* GetBrowserCompositorLayer() override;
+   void InitAsChild(gfx::NativeView parent_view) override;
+   void SetSize(const gfx::Size& size) override;
+   void SetBounds(const gfx::Rect& rect) override;
+diff --git a/content/browser/renderer_host/render_widget_host_view_mac.mm b/content/browser/renderer_host/render_widget_host_view_mac.mm
+index 85ec17b..18e3478 100644
+--- a/content/browser/renderer_host/render_widget_host_view_mac.mm
++++ b/content/browser/renderer_host/render_widget_host_view_mac.mm
+@@ -479,6 +479,12 @@ ui::Compositor* RenderWidgetHostViewMac::GetCompositor() {
+   return browser_compositor_ ? browser_compositor_->GetCompositor() : nullptr;
+ }
+ 
++ui::Layer* RenderWidgetHostViewMac::GetBrowserCompositorLayer() {
++  return browser_compositor_
++             ? browser_compositor_->GetDelegatedFrameHostLayer()
++             : nullptr;
++}
++
+ void RenderWidgetHostViewMac::InitAsPopup(
+     RenderWidgetHostView* parent_host_view,
+     const gfx::Rect& pos,
