@@ -64,3 +64,21 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 `patches/mac-port/*.patch` holds macOS fixes for **public** code that are not yet folded into the series. They are applied after the series, in `prepare` and again at the start of every build chunk, so a resumed run picks up a new fix without recompiling what is already built. A fix that touches private code never goes here.
 
 Private macOS fixes live encrypted as `private/mac-port/NNNN.patch.enc` and are decrypted and applied quietly after the public fixes when `series: all` (repeatable across chunks with stable file times; `prepare` records plain SHA-256s in `src/.chromaphore-fixups`). Keep the plain-text LF `*.patch` files outside any git repo and stage them with `py -3 -I tools\stage_patches.py --mac-port-source C:\path\to\private-mac-port --key-file C:\path\to\macos-build.key` (either standalone or alongside `--source`; omitting `--mac-port-source` leaves `private/mac-port/` untouched; pass `--allow-empty` to clear `private/mac-port/`).
+
+## Private testing (`series: all`)
+
+1. **Stage private test data** (kept outside any git repository) into `private/test/NNNN.enc`:
+   ```powershell
+   py -3 -I tools\stage_patches.py `
+     --test-data-source C:\path\to\private-test `
+     --key-file C:\path\to\macos-build.key
+   ```
+   `private/test/0001.enc` holds the hostile-switch list (one switch per line; `#` comments and blank lines ignored).
+2. **Trigger the workflow** (`Actions -> Private test Chromaphore (macOS arm64) -> Run workflow`) with `run_id` set to the build run that produced `chromaphore-macos-arm64-all`. The public log prints only fixed progress lines and numeric counts; all reports, screenshots, videos, crash reports, and captured stdout/stderr are encrypted into the `test-report-all` artifact (`retention-days: 10`), with nothing written to the step summary.
+3. **Open the report locally (Windows)** into a folder outside any git repository (requires `openssl` and `zstd`):
+   ```powershell
+   py -3 -I tools\open_private_report.py `
+     --key-file C:\path\to\macos-build.key `
+     --input C:\path\to\downloaded\test-report-all `
+     --output C:\path\outside\git\report-out
+   ```

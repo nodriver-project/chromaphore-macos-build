@@ -1227,13 +1227,18 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Smoke test packaged Chromaphore macOS arm64 artifact")
-    parser.add_argument("--artifact-dir", required=True, help="Directory with downloaded artifact files")
+    parser.add_argument("--artifact-dir", default="", help="Directory with downloaded artifact files")
+    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked Chromium.app")
     parser.add_argument("--output-dir", required=True, help="Directory for smoke report and screenshots")
     parser.add_argument("--run-id", default="", help="Source workflow run ID")
     parser.add_argument("--artifact-name", default="", help="Source artifact name")
     args = parser.parse_args()
 
-    artifact_dir = Path(args.artifact_dir).resolve()
+    if not args.artifact_dir and not args.unpacked_dir:
+        parser.error("Either --artifact-dir or --unpacked-dir is required.")
+
+    artifact_dir = Path(args.artifact_dir).resolve() if args.artifact_dir else None
+    pre_unpacked_dir = Path(args.unpacked_dir).resolve() if args.unpacked_dir else None
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1262,58 +1267,68 @@ def main() -> int:
         pkg: dict[str, Any] = {}
         report["checks"]["package"] = pkg
 
-        if not artifact_dir.is_dir():
-            report["fatal_error"] = f"Artifact directory does not exist: {artifact_dir}"
-            log(f"ERROR: {report['fatal_error']}")
-            return 1
-
-        # Guard against encrypted series=all artifacts
-        enc_files = sorted(artifact_dir.glob("*.enc"))
-        if enc_files:
-            names = ", ".join(p.name for p in enc_files)
-            report["fatal_error"] = (
-                f"Encrypted artifact ({names}) is not supported by smoke.yml. "
-                "Use an unencrypted artifact built with series=public or series=none."
-            )
-            pkg["encrypted"] = {"passed": False, "files": [p.name for p in enc_files]}
-            log(f"ERROR: {report['fatal_error']}")
-            return 1
-
-        archives = sorted(artifact_dir.glob("*.tar.xz"))
-        if len(archives) != 1:
-            report["fatal_error"] = (
-                f"Expected exactly one .tar.xz in {artifact_dir}, found {[p.name for p in archives]}"
-            )
-            log(f"ERROR: {report['fatal_error']}")
-            return 1
-        archive = archives[0]
-        pkg["archive"] = archive.name
-
-        # Verify SHA256SUMS.txt
-        sums_file = artifact_dir / "SHA256SUMS.txt"
-        if sums_file.is_file():
-            rc, out = run_cmd(["shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=artifact_dir, timeout=120.0)
-            pkg["sha256"] = {"passed": rc == 0, "returncode": rc, "output": out}
-            log(f"SHA256SUMS.txt verify (rc={rc}): {out}")
+        if pre_unpacked_dir is not None:
+            if not pre_unpacked_dir.is_dir():
+                report["fatal_error"] = f"Unpacked directory does not exist: {pre_unpacked_dir}"
+                log(f"ERROR: {report['fatal_error']}")
+                return 1
+            unpack_dir = pre_unpacked_dir
+            pkg["unpacked_dir"] = str(unpack_dir)
+            pkg["unpack"] = {"passed": True, "skipped": True}
         else:
-            pkg["sha256"] = {"passed": False, "error": "SHA256SUMS.txt missing"}
-            log("WARNING: SHA256SUMS.txt missing")
+            assert artifact_dir is not None
+            if not artifact_dir.is_dir():
+                report["fatal_error"] = f"Artifact directory does not exist: {artifact_dir}"
+                log(f"ERROR: {report['fatal_error']}")
+                return 1
 
-        # Unpack
-        unpack_dir = work_dir / "unpacked"
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-        log(f"Unpacking {archive.name}")
-        rc, out = run_cmd(["tar", "-xf", str(archive), "-C", str(unpack_dir)], timeout=300.0)
-        pkg["unpack"] = {"passed": rc == 0, "returncode": rc, "output": out}
-        if rc != 0:
-            report["fatal_error"] = f"Failed to unpack {archive.name}: {out}"
-            log(f"ERROR: {report['fatal_error']}")
-            return 1
+            # Guard against encrypted series=all artifacts
+            enc_files = sorted(artifact_dir.glob("*.enc"))
+            if enc_files:
+                names = ", ".join(p.name for p in enc_files)
+                report["fatal_error"] = (
+                    f"Encrypted artifact ({names}) is not supported by smoke.yml. "
+                    "Use an unencrypted artifact built with series=public or series=none."
+                )
+                pkg["encrypted"] = {"passed": False, "files": [p.name for p in enc_files]}
+                log(f"ERROR: {report['fatal_error']}")
+                return 1
+
+            archives = sorted(artifact_dir.glob("*.tar.xz"))
+            if len(archives) != 1:
+                report["fatal_error"] = (
+                    f"Expected exactly one .tar.xz in {artifact_dir}, found {[p.name for p in archives]}"
+                )
+                log(f"ERROR: {report['fatal_error']}")
+                return 1
+            archive = archives[0]
+            pkg["archive"] = archive.name
+
+            # Verify SHA256SUMS.txt
+            sums_file = artifact_dir / "SHA256SUMS.txt"
+            if sums_file.is_file():
+                rc, out = run_cmd(["shasum", "-a", "256", "-c", "SHA256SUMS.txt"], cwd=artifact_dir, timeout=120.0)
+                pkg["sha256"] = {"passed": rc == 0, "returncode": rc, "output": out}
+                log(f"SHA256SUMS.txt verify (rc={rc}): {out}")
+            else:
+                pkg["sha256"] = {"passed": False, "error": "SHA256SUMS.txt missing"}
+                log("WARNING: SHA256SUMS.txt missing")
+
+            # Unpack
+            unpack_dir = work_dir / "unpacked"
+            unpack_dir.mkdir(parents=True, exist_ok=True)
+            log(f"Unpacking {archive.name}")
+            rc, out = run_cmd(["tar", "-xf", str(archive), "-C", str(unpack_dir)], timeout=300.0)
+            pkg["unpack"] = {"passed": rc == 0, "returncode": rc, "output": out}
+            if rc != 0:
+                report["fatal_error"] = f"Failed to unpack {archive.name}: {out}"
+                log(f"ERROR: {report['fatal_error']}")
+                return 1
 
         app_dir = unpack_dir / "Chromium.app"
         chromedriver_bin = unpack_dir / "chromedriver"
         if not app_dir.is_dir():
-            report["fatal_error"] = f"Missing Chromium.app after unpacking {archive.name}"
+            report["fatal_error"] = f"Missing Chromium.app in {unpack_dir}"
             log(f"ERROR: {report['fatal_error']}")
             return 1
 

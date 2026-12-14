@@ -13,6 +13,10 @@ top-level *.patch files, and v8/, skia/, ungoogled/ subdirectories):
     name, read as raw bytes, refusing all-CRLF files) into
     <repo-root>/private/mac-port/NNNN.patch.enc with the same cipher and
     round-trip check. Without --mac-port-source, private/mac-port/ is untouched.
+  - With --test-data-source <dir>, encrypts every regular file in <dir> (sorted
+    by name, read as raw bytes, refusing BOM/NUL/all-CRLF/non-UTF-8 files) into
+    <repo-root>/private/test/NNNN.enc with the same cipher and round-trip check.
+    Without --test-data-source, private/test/ is untouched.
 
 Can also generate a fresh 32-random-byte ASCII key file (no BOM) via
 `--generate-key --key-file <path>`.
@@ -378,6 +382,33 @@ def read_plain_patch_bytes(src: Path, label: str) -> bytes:
     return raw
 
 
+def validate_test_data_bytes(data: bytes, label: str) -> None:
+    """Validates a plain-text private test-data file before staging."""
+    if data.startswith(
+        (b"\xef\xbb\xbf", b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
+    ):
+        raise RuntimeError(f"{label}: file contains a byte-order mark (BOM)")
+    if b"\x00" in data:
+        raise RuntimeError(f"{label}: file contains a NUL byte")
+    crlf = data.count(b"\r\n")
+    if crlf and crlf == data.count(b"\n"):
+        raise RuntimeError(f"{label}: every line ends in CRLF; stage from LF files")
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"{label}: file is not valid UTF-8") from exc
+
+
+def read_plain_test_data_bytes(src: Path, label: str) -> bytes:
+    """Reads and validates a private test-data file as raw bytes from disk."""
+    try:
+        raw = src.read_bytes()
+    except OSError as exc:
+        raise RuntimeError(f"{label}: failed to read file") from exc
+    validate_test_data_bytes(raw, label)
+    return raw
+
+
 def stage_public(source: Path, public_dir: Path, private_set: set[str]) -> int:
     if public_dir.exists():
         shutil.rmtree(public_dir)
@@ -533,6 +564,69 @@ def stage_private_mac_port(
     return len(payloads)
 
 
+def stage_private_test_data(
+    openssl_bin: str,
+    test_data_source: Path,
+    test_data_dir: Path,
+    key: str,
+    verify: bool,
+    allow_empty: bool = False,
+) -> int:
+    if not test_data_source.is_dir():
+        raise RuntimeError("test-data source directory not found")
+
+    files = sorted(
+        (p for p in test_data_source.iterdir() if p.is_file()),
+        key=lambda p: p.name,
+    )
+    if not files:
+        if not allow_empty:
+            raise RuntimeError(
+                "test-data source directory contains no regular files "
+                "(pass --allow-empty to clear private/test/)"
+            )
+        if test_data_dir.exists():
+            for old in test_data_dir.glob("*.enc"):
+                if old.is_file():
+                    old.unlink()
+            try:
+                test_data_dir.rmdir()
+            except OSError:
+                pass
+        return 0
+
+    payloads = [
+        read_plain_test_data_bytes(p, f"test-data file #{idx}")
+        for idx, p in enumerate(files, start=1)
+    ]
+
+    test_data_dir.mkdir(parents=True, exist_ok=True)
+    expected_names: set[str] = set()
+
+    with temp_openssl_key_file(key) as key_path:
+        for idx, data in enumerate(payloads, start=1):
+            dst = test_data_dir / f"{idx:04d}.enc"
+            expected_names.add(dst.name)
+            if dst.is_file():
+                existing = decrypt_bytes(openssl_bin, dst, key_path)
+                if existing is not None and existing == data:
+                    continue
+            with tempfile.TemporaryDirectory() as plain_dir:
+                plain = Path(plain_dir) / "data"
+                plain.write_bytes(data)
+                encrypt_file(
+                    openssl_bin, plain, dst, key_path, label=f"test-data file #{idx}"
+                )
+                if verify:
+                    verify_roundtrip(openssl_bin, plain, dst, key_path)
+
+    for old in test_data_dir.glob("*.enc"):
+        if old.is_file() and old.name not in expected_names:
+            old.unlink()
+
+    return len(payloads)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Stage public patches and encrypt private patches."
@@ -548,6 +642,12 @@ def main() -> None:
         type=Path,
         default=None,
         help="Path to a folder of plain-text private mac-port *.patch files to encrypt into private/mac-port/",
+    )
+    parser.add_argument(
+        "--test-data-source",
+        type=Path,
+        default=None,
+        help="Path to a folder of plain-text private test-data files to encrypt into private/test/",
     )
     parser.add_argument(
         "--key-file",
@@ -584,7 +684,7 @@ def main() -> None:
     parser.add_argument(
         "--allow-empty",
         action="store_true",
-        help="Allow --mac-port-source with no *.patch files (clears private/mac-port/)",
+        help="Allow --mac-port-source or --test-data-source with no files (clears the target private/ subfolder)",
     )
     args = parser.parse_args()
 
@@ -592,12 +692,13 @@ def main() -> None:
     if args.generate_key:
         generate_key_file(key_file, force=args.force)
         print(f"Generated 32-byte random ASCII key at {key_file}")
-        if args.source is None and args.mac_port_source is None:
+        if args.source is None and args.mac_port_source is None and args.test_data_source is None:
             return
 
-    if args.source is None and args.mac_port_source is None:
+    if args.source is None and args.mac_port_source is None and args.test_data_source is None:
         raise RuntimeError(
-            "--source or --mac-port-source is required unless --generate-key is used alone"
+            "--source, --mac-port-source, or --test-data-source is required "
+            "unless --generate-key is used alone"
         )
 
     repo_root = args.repo_root.resolve()
@@ -609,6 +710,10 @@ def main() -> None:
     if args.mac_port_source is not None:
         ensure_source_outside_git(
             args.mac_port_source.resolve(), repo_root, "--mac-port-source"
+        )
+    if args.test_data_source is not None:
+        ensure_source_outside_git(
+            args.test_data_source.resolve(), repo_root, "--test-data-source"
         )
 
     openssl_bin = find_openssl(args.openssl)
@@ -649,6 +754,21 @@ def main() -> None:
         print(
             f"Encrypted {mac_port_count} private mac-port patches into "
             f"{repo_root / 'private' / 'mac-port'}"
+            + (" (round-trip verified)" if not args.no_verify else "")
+        )
+
+    if args.test_data_source is not None:
+        test_data_count = stage_private_test_data(
+            openssl_bin,
+            args.test_data_source.resolve(),
+            repo_root / "private" / "test",
+            key,
+            verify=not args.no_verify,
+            allow_empty=args.allow_empty,
+        )
+        print(
+            f"Encrypted {test_data_count} private test-data files into "
+            f"{repo_root / 'private' / 'test'}"
             + (" (round-trip verified)" if not args.no_verify else "")
         )
 

@@ -3986,9 +3986,41 @@ def unpack_artifact(artifact_dir: Path, work_dir: Path) -> tuple[Path | None, di
     return app_binary, pkg, None
 
 
+def locate_unpacked_app(unpacked_dir: Path) -> tuple[Path | None, dict[str, Any], str | None]:
+    pkg: dict[str, Any] = {"unpacked_dir": str(unpacked_dir)}
+    if not unpacked_dir.is_dir():
+        return None, pkg, f"Unpacked directory does not exist: {unpacked_dir}"
+    if sys.platform == "darwin":
+        app_dir = unpacked_dir / "Chromium.app"
+        if not app_dir.is_dir():
+            return None, pkg, f"Missing Chromium.app in {unpacked_dir}"
+        run_cmd(["xattr", "-cr", str(app_dir)], timeout=60.0)
+        executable_name = "Chromium"
+        plist_path = app_dir / "Contents" / "Info.plist"
+        try:
+            with open(plist_path, "rb") as f:
+                plist_data = plistlib.load(f)
+            pkg["version"] = plist_data.get("CFBundleShortVersionString")
+            pkg["bundle_id"] = plist_data.get("CFBundleIdentifier")
+            executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
+        except Exception as exc:
+            pkg["plist_error"] = str(exc)
+        app_binary = app_dir / "Contents" / "MacOS" / executable_name
+        if not app_binary.is_file():
+            return None, pkg, f"App binary not found at {app_binary}"
+        return app_binary, pkg, None
+
+    existing = _find_binary_in_dir(unpacked_dir)
+    if existing is None:
+        return None, pkg, f"Browser binary not found in {unpacked_dir}"
+    pkg["binary"] = str(existing)
+    return existing, pkg, None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Feature probe for Chromaphore builds")
     parser.add_argument("--artifact-dir", default="", help="Directory with downloaded or unpacked artifact files")
+    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked Chromium.app")
     parser.add_argument("--binary", default="", help="Direct path to browser executable (optional on Windows/Linux)")
     parser.add_argument("--output-dir", required=True, help="Directory for feature report, screenshots, and video")
     parser.add_argument("--run-id", default="", help="Source workflow run ID")
@@ -4003,10 +4035,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.artifact_dir and not args.binary:
-        parser.error("Either --artifact-dir or --binary is required.")
+    if not args.artifact_dir and not args.binary and not args.unpacked_dir:
+        parser.error("Either --artifact-dir, --unpacked-dir, or --binary is required.")
 
     artifact_dir = Path(args.artifact_dir).resolve() if args.artifact_dir else None
+    pre_unpacked_dir = Path(args.unpacked_dir).resolve() if args.unpacked_dir else None
     output_dir = Path(args.output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4049,6 +4082,8 @@ def main() -> int:
                 app_binary, pkg, err = None, {}, f"Browser binary not found: {bin_path}"
             else:
                 app_binary, pkg, err = bin_path, {"binary": str(bin_path)}, None
+        elif pre_unpacked_dir is not None:
+            app_binary, pkg, err = locate_unpacked_app(pre_unpacked_dir)
         else:
             assert artifact_dir is not None
             app_binary, pkg, err = unpack_artifact(artifact_dir, work_dir)
