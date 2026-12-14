@@ -78,6 +78,29 @@ fi
   sign_adhoc --identifier web_app_shortcut_copier \
     --options restrict,library,runtime,kill "$HELPERS/web_app_shortcut_copier"
 
+# Helpers with no entry above. Chromium 158 ships "Chromium Helper (Aperitif GPU)" and "(Aperitif Renderer)",
+# and run 49147908844's package job failed verification because they were left unsigned. Sign each like the
+# stock helper of its kind, under its own bundle identifier.
+shopt -s nullglob
+for helper in "$HELPERS"/*.app; do
+  case "$(basename "$helper")" in
+    "Chromium Helper.app"|"Chromium Helper (Renderer).app"|"Chromium Helper (GPU).app"|"Chromium Helper (Alerts).app")
+      continue ;;
+  esac
+  helper_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$helper/Contents/Info.plist")"
+  case "$(basename "$helper")" in
+    *Renderer*)
+      sign_adhoc --identifier "$helper_id" --options restrict,kill,runtime \
+        --entitlements "$ENTITLEMENTS/helper-renderer-entitlements.plist" "$helper" ;;
+    *GPU*)
+      sign_adhoc --identifier "$helper_id" --options restrict,kill,runtime \
+        --entitlements "$ENTITLEMENTS/helper-gpu-entitlements.plist" "$helper" ;;
+    *)
+      sign_adhoc --identifier "$helper_id" --options restrict,library,runtime,kill "$helper" ;;
+  esac
+done
+shopt -u nullglob
+
 shopt -s nullglob
 for dylib in "$LIBRARIES"/*.dylib; do
   sign_adhoc --identifier "$(basename "$dylib" .dylib)" "$dylib"
