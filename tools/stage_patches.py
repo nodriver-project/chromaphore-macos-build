@@ -13,8 +13,9 @@ top-level *.patch files, and v8/, skia/, ungoogled/ subdirectories):
     name, read as raw bytes, refusing all-CRLF files) into
     <repo-root>/private/mac-port/NNNN.patch.enc with the same cipher and
     round-trip check. Without --mac-port-source, private/mac-port/ is untouched.
-  - With --test-data-source <dir>, encrypts every regular file in <dir> (sorted
-    by name, read as raw bytes, refusing BOM/NUL/all-CRLF/non-UTF-8 files) into
+  - With --test-data-source <dir>, encrypts every regular file in <dir> (each
+    named NNNN-<name>, refusing dotfiles, duplicate numbers, or other names;
+    read as raw bytes, refusing BOM/NUL/all-CRLF/non-UTF-8 files) into
     <repo-root>/private/test/NNNN.enc with the same cipher and round-trip check.
     Without --test-data-source, private/test/ is untouched.
 
@@ -52,6 +53,7 @@ OPENSSL_CIPHER_ARGS = ("-aes-256-cbc", "-pbkdf2", "-iter", "600000", "-md", "sha
 MIN_KEY_BYTES = 32
 PRIVATE_LINE_RE = re.compile(r"^\s+(\S+\.patch)\s*$")
 PATCH_ENTRY_RE = re.compile(r"\S+\.patch\b")
+TEST_DATA_NAME_RE = re.compile(r"^([0-9]{4})-.+$")
 
 
 def find_openssl(explicit: str | None) -> str:
@@ -520,7 +522,7 @@ def stage_private_mac_port(
         if not allow_empty:
             raise RuntimeError(
                 "mac-port source directory contains no *.patch files "
-                "(pass --allow-empty to clear private/mac-port/)"
+                "(pass --allow-empty-mac-port to clear private/mac-port/)"
             )
         if mac_port_dir.exists():
             for old in mac_port_dir.glob("*.enc"):
@@ -575,15 +577,12 @@ def stage_private_test_data(
     if not test_data_source.is_dir():
         raise RuntimeError("test-data source directory not found")
 
-    files = sorted(
-        (p for p in test_data_source.iterdir() if p.is_file()),
-        key=lambda p: p.name,
-    )
-    if not files:
+    entries = sorted(test_data_source.iterdir(), key=lambda p: p.name)
+    if not entries:
         if not allow_empty:
             raise RuntimeError(
-                "test-data source directory contains no regular files "
-                "(pass --allow-empty to clear private/test/)"
+                "test-data source directory contains no files "
+                "(pass --allow-empty-test-data to clear private/test/)"
             )
         if test_data_dir.exists():
             for old in test_data_dir.glob("*.enc"):
@@ -595,17 +594,41 @@ def stage_private_test_data(
                 pass
         return 0
 
+    numbered_files: list[tuple[int, str, Path]] = []
+    seen_numbers: set[str] = set()
+    for idx, entry in enumerate(entries, start=1):
+        if entry.name.startswith("."):
+            raise RuntimeError(
+                f"test-data entry #{idx} is a dotfile; only NNNN-<name> files are allowed"
+            )
+        if not entry.is_file():
+            raise RuntimeError(
+                f"test-data entry #{idx} is not a regular file; only NNNN-<name> files are allowed"
+            )
+        match = TEST_DATA_NAME_RE.match(entry.name)
+        if not match:
+            raise RuntimeError(
+                f"test-data entry #{idx} does not match required NNNN-<name> format"
+            )
+        num = match.group(1)
+        if num in seen_numbers:
+            raise RuntimeError(
+                f"test-data entry #{idx} duplicates number {num}"
+            )
+        seen_numbers.add(num)
+        numbered_files.append((idx, num, entry))
+
     payloads = [
-        read_plain_test_data_bytes(p, f"test-data file #{idx}")
-        for idx, p in enumerate(files, start=1)
+        (idx, num, read_plain_test_data_bytes(path, f"test-data file #{idx}"))
+        for idx, num, path in numbered_files
     ]
 
     test_data_dir.mkdir(parents=True, exist_ok=True)
     expected_names: set[str] = set()
 
     with temp_openssl_key_file(key) as key_path:
-        for idx, data in enumerate(payloads, start=1):
-            dst = test_data_dir / f"{idx:04d}.enc"
+        for idx, num, data in payloads:
+            dst = test_data_dir / f"{num}.enc"
             expected_names.add(dst.name)
             if dst.is_file():
                 existing = decrypt_bytes(openssl_bin, dst, key_path)
@@ -682,9 +705,14 @@ def main() -> None:
         help="Skip in-memory decrypt round-trip verification",
     )
     parser.add_argument(
-        "--allow-empty",
+        "--allow-empty-mac-port",
         action="store_true",
-        help="Allow --mac-port-source or --test-data-source with no files (clears the target private/ subfolder)",
+        help="Allow --mac-port-source with no *.patch files (clears private/mac-port/)",
+    )
+    parser.add_argument(
+        "--allow-empty-test-data",
+        action="store_true",
+        help="Allow --test-data-source with no files (clears private/test/)",
     )
     args = parser.parse_args()
 
@@ -749,7 +777,7 @@ def main() -> None:
             repo_root / "private" / "mac-port",
             key,
             verify=not args.no_verify,
-            allow_empty=args.allow_empty,
+            allow_empty=args.allow_empty_mac_port,
         )
         print(
             f"Encrypted {mac_port_count} private mac-port patches into "
@@ -764,7 +792,7 @@ def main() -> None:
             repo_root / "private" / "test",
             key,
             verify=not args.no_verify,
-            allow_empty=args.allow_empty,
+            allow_empty=args.allow_empty_test_data,
         )
         print(
             f"Encrypted {test_data_count} private test-data files into "

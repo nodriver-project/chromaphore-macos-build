@@ -53,7 +53,7 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 ## Security
 
 - Private patches, file names, and source lines never appear unencrypted in git, public logs, or artifacts.
-- `MACOS_BUILD_KEY` is written to a `0600` file in `$RUNNER_TEMP` in a dedicated early step, unset from the environment, passed to OpenSSL only via `-pass file:`, and removed in a `finally` (`if: always()`) step.
+- `MACOS_BUILD_KEY` is written to a `0600` file in `$RUNNER_TEMP` right before it is needed, unset from the environment, passed to OpenSSL only via `-pass file:`, and removed before upload steps (with an `if: always()` backstop).
 - For `series: all`:
   - `chromaphore-src`, `chromaphore-out-NN`, and the final `.tar.xz.enc` package are stream-encrypted (`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`).
   - Post-patch toolchain output, `gn bootstrap`, `gn gen`, `ninja`, `codesign`, and `tar` output are captured to private log files, encrypted, and uploaded as `chromaphore-log-{prepare,build-NN,package}` (even on failure). Public job logs show only numeric ninja progress (`[done/total pct%]`) and final pass/fail status.
@@ -63,17 +63,17 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 
 `patches/mac-port/*.patch` holds macOS fixes for **public** code that are not yet folded into the series. They are applied after the series, in `prepare` and again at the start of every build chunk, so a resumed run picks up a new fix without recompiling what is already built. A fix that touches private code never goes here.
 
-Private macOS fixes live encrypted as `private/mac-port/NNNN.patch.enc` and are decrypted and applied quietly after the public fixes when `series: all` (repeatable across chunks with stable file times; `prepare` records plain SHA-256s in `src/.chromaphore-fixups`). Keep the plain-text LF `*.patch` files outside any git repo and stage them with `py -3 -I tools\stage_patches.py --mac-port-source C:\path\to\private-mac-port --key-file C:\path\to\macos-build.key` (either standalone or alongside `--source`; omitting `--mac-port-source` leaves `private/mac-port/` untouched; pass `--allow-empty` to clear `private/mac-port/`).
+Private macOS fixes live encrypted as `private/mac-port/NNNN.patch.enc` and are decrypted and applied quietly after the public fixes when `series: all` (repeatable across chunks with stable file times; `prepare` records plain SHA-256s in `src/.chromaphore-fixups`). Keep the plain-text LF `*.patch` files outside any git repo and stage them with `py -3 -I tools\stage_patches.py --mac-port-source C:\path\to\private-mac-port --key-file C:\path\to\macos-build.key` (either standalone or alongside `--source`; omitting `--mac-port-source` leaves `private/mac-port/` untouched; pass `--allow-empty-mac-port` to clear `private/mac-port/`).
 
 ## Private testing (`series: all`)
 
-1. **Stage private test data** (kept outside any git repository) into `private/test/NNNN.enc`:
+1. **Stage private test data** (kept outside any git repository; every file must be named `NNNN-<name>` with no dotfiles or duplicate numbers) into `private/test/NNNN.enc` (pass `--allow-empty-test-data` to clear `private/test/`):
    ```powershell
    py -3 -I tools\stage_patches.py `
      --test-data-source C:\path\to\private-test `
      --key-file C:\path\to\macos-build.key
    ```
-   `private/test/0001.enc` holds the hostile-switch list (one switch per line; `#` comments and blank lines ignored).
+   `private/test/0001.enc` holds the hostile-switch list, whose first line must be `# chromaphore hostile switches v1` (one switch per line; `#` comments and blank lines ignored). If `private/test/0001.enc` is not staged, the feature test still runs without hostile switches.
 2. **Trigger the workflow** (`Actions -> Private test Chromaphore (macOS arm64) -> Run workflow`) with `run_id` set to the build run that produced `chromaphore-macos-arm64-all`. The public log prints only fixed progress lines and numeric counts; all reports, screenshots, videos, crash reports, and captured stdout/stderr are encrypted into the `test-report-all` artifact (`retention-days: 10`), with nothing written to the step summary.
 3. **Open the report locally (Windows)** into a folder outside any git repository (requires `openssl` and `zstd`):
    ```powershell

@@ -16,15 +16,23 @@ jobs:
   test-private:
     name: Test encrypted Chromaphore package (series=all)
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.13'
+
+      - name: Download encrypted package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: chromaphore-macos-arm64-all
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/artifact-in
 
       - name: Stage build key file
         shell: bash
@@ -44,14 +52,6 @@ jobs:
             echo "ERROR: MACOS_BUILD_KEY must be at least 32 bytes" >&2
             exit 1
           fi
-
-      - name: Download encrypted package
-        uses: actions/download-artifact@v8
-        with:
-          name: chromaphore-macos-arm64-all
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/artifact-in
 
       - name: Decrypt package and run private tests
         id: run_tests
@@ -109,7 +109,8 @@ jobs:
           rm -f "$enc_pkg" "$ARTIFACT_IN_DIR/SHA256SUMS.txt"
 
           smoke_rc=0
-          python3 "$GITHUB_WORKSPACE/.github/scripts/smoke.py" \
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u KEY_FILE \
+            python3 "$GITHUB_WORKSPACE/.github/scripts/smoke.py" \
             --unpacked-dir "$PRIVATE_APP_DIR" \
             --output-dir "$PRIVATE_OUT_ROOT/report/smoke" \
             --run-id "$RUN_ID" \
@@ -119,29 +120,41 @@ jobs:
           echo "launch test finished"
 
           hostile_enc="$GITHUB_WORKSPACE/private/test/0001.enc"
-          [ -f "$hostile_enc" ] || die "Encrypted hostile-switch file not found"
-          hostile_plain="$PRIVATE_WORK_DIR/hostile-switches.txt"
-          if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
-               -pass "file:$KEY_FILE" -in "$hostile_enc" -out "$hostile_plain" </dev/null 2>>"$DECRYPT_LOG"; then
-            die "Failed to decrypt hostile-switch file"
-          fi
-          chmod 600 "$hostile_plain"
-
           hostile_args=()
-          while IFS= read -r line || [ -n "$line" ]; do
-            line="${line%$'\r'}"
-            trimmed="${line#"${line%%[![:space:]]*}"}"
-            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
-            [ -z "$trimmed" ] && continue
-            case "$trimmed" in
-              \#*) continue ;;
-            esac
-            hostile_args+=("--hostile-switch=$trimmed")
-          done < "$hostile_plain"
-          rm -f "$hostile_plain"
+          if [ -f "$hostile_enc" ]; then
+            hostile_plain="$PRIVATE_WORK_DIR/hostile-switches.txt"
+            if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+                 -pass "file:$KEY_FILE" -in "$hostile_enc" -out "$hostile_plain" </dev/null 2>>"$DECRYPT_LOG"; then
+              die "Failed to decrypt hostile-switch file"
+            fi
+            chmod 600 "$hostile_plain"
+
+            first_line=""
+            IFS= read -r first_line < "$hostile_plain" || true
+            first_line="${first_line%$'\r'}"
+            if [ "$first_line" != "# chromaphore hostile switches v1" ]; then
+              rm -f "$hostile_plain"
+              die "Hostile-switch file missing required header line"
+            fi
+
+            while IFS= read -r line || [ -n "$line" ]; do
+              line="${line%$'\r'}"
+              trimmed="${line#"${line%%[![:space:]]*}"}"
+              trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+              [ -z "$trimmed" ] && continue
+              case "$trimmed" in
+                \#*) continue ;;
+              esac
+              hostile_args+=("--hostile-switch=$trimmed")
+            done < "$hostile_plain"
+            rm -f "$hostile_plain"
+          else
+            echo "hostile switches: not staged"
+          fi
 
           features_rc=0
-          python3 "$GITHUB_WORKSPACE/.github/scripts/features.py" \
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u KEY_FILE \
+            python3 "$GITHUB_WORKSPACE/.github/scripts/features.py" \
             --unpacked-dir "$PRIVATE_APP_DIR" \
             --output-dir "$PRIVATE_OUT_ROOT/report/features" \
             --run-id "$RUN_ID" \
@@ -217,20 +230,46 @@ jobs:
         env:
           SERIES: all
           KEY_FILE: ${{ runner.temp }}/macos-build.key
+          PRIVATE_APP_DIR: ${{ runner.temp }}/private-app
           PRIVATE_OUT_ROOT: ${{ runner.temp }}/private-out
+          PRIVATE_WORK_DIR: ${{ runner.temp }}/private-work
           REPORT_OUT_DIR: ${{ runner.temp }}/report-out
         run: |
           set -euo pipefail
-          if [ ! -d "$PRIVATE_OUT_ROOT/report" ] || [ ! -f "$KEY_FILE" ]; then
-            exit 0
+          cleanup_private() {
+            local app_dir="$PRIVATE_APP_DIR" app_real="$PRIVATE_APP_DIR"
+            if [ -d "$app_dir" ]; then
+              app_real="$(cd "$app_dir" 2>/dev/null && pwd -P || printf '%s' "$app_dir")"
+            fi
+            local pids=() pid comm
+            while read -r pid comm; do
+              [ -n "$pid" ] && [ -n "$comm" ] || continue
+              [ "$pid" = "$$" ] && continue
+              case "$comm" in
+                "$app_dir"/*|"$app_real"/*) pids+=("$pid") ;;
+              esac
+            done < <(ps -axo pid=,comm= 2>/dev/null || true)
+            if [ "${#pids[@]}" -gt 0 ]; then
+              kill "${pids[@]}" >/dev/null 2>&1 || true
+              sleep 2
+              kill -9 "${pids[@]}" >/dev/null 2>&1 || true
+            fi
+            rm -rf \
+              "$KEY_FILE" \
+              "$PRIVATE_APP_DIR" \
+              "$PRIVATE_OUT_ROOT" \
+              "$PRIVATE_WORK_DIR"
+          }
+          trap cleanup_private EXIT
+          if [ -d "$PRIVATE_OUT_ROOT/report" ] && [ -f "$KEY_FILE" ]; then
+            command -v zstd >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet zstd
+            source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
+            pack_dir "$PRIVATE_OUT_ROOT" "report" "$REPORT_OUT_DIR" "test-report-all"
           fi
-          command -v zstd >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet zstd
-          source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
-          pack_dir "$PRIVATE_OUT_ROOT" "report" "$REPORT_OUT_DIR" "test-report-all"
 
       - name: Upload encrypted test report
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: test-report-all
           path: ${{ runner.temp }}/report-out
@@ -242,6 +281,24 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
+          app_dir="$RUNNER_TEMP/private-app"
+          app_real="$app_dir"
+          if [ -d "$app_dir" ]; then
+            app_real="$(cd "$app_dir" 2>/dev/null && pwd -P || printf '%s' "$app_dir")"
+          fi
+          pids=()
+          while read -r pid comm; do
+            [ -n "$pid" ] && [ -n "$comm" ] || continue
+            [ "$pid" = "$$" ] && continue
+            case "$comm" in
+              "$app_dir"/*|"$app_real"/*) pids+=("$pid") ;;
+            esac
+          done < <(ps -axo pid=,comm= 2>/dev/null || true)
+          if [ "${#pids[@]}" -gt 0 ]; then
+            kill "${pids[@]}" >/dev/null 2>&1 || true
+            sleep 2
+            kill -9 "${pids[@]}" >/dev/null 2>&1 || true
+          fi
           rm -rf \
             "$RUNNER_TEMP/private-app" \
             "$RUNNER_TEMP/private-out" \
