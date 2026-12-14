@@ -70,8 +70,8 @@ select_openssl() {
     fi
   done
   rm -f "$probe_key"
-  log "System openssl lacks -pbkdf2/-iter support; installing Homebrew openssl@3"
-  HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet openssl@3
+  log "System openssl lacks -pbkdf2/-iter support; installing Homebrew openssl@3" >&2
+  HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet openssl@3 >&2
   printf '%s/bin/openssl\n' "$(brew --prefix openssl@3)"
 }
 
@@ -227,10 +227,14 @@ apply_fixups() {
     if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$p" </dev/null >/dev/null 2>&1; then
       continue  # this source already has it
     fi
-    if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null; then
+    # With series=all the source holds private changes, and patch reports where hunks landed in them:
+    # its output goes to the encrypted log, never the public one.
+    local sink=/dev/stdout
+    [ "${SERIES:-none}" != "all" ] || sink="$(private_err_sink)"
+    if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1; then
       die "Mac-port patch failed dry-run: $(basename "$p")"
     fi
-    patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null
+    patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1
     sha="$(shasum -a 256 "$p" | cut -c1-16)"
     stamp="$stamp_dir/$(basename "$p").$sha"
     [ -e "$stamp" ] || : > "$stamp"

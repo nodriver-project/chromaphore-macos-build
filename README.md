@@ -6,12 +6,12 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
 
 1. **Generate a key (once) and stage patches locally (Windows)** before running `public` or `all` builds (`none` uses the two committed build-fix patches in `patches/build-fixes/` and needs no extra staging):
    ```powershell
-   py -3 -I C:\Users\leofo\IdeaProjects\chromaphore-macos-build\tools\stage_patches.py `
+   py -3 -I tools\stage_patches.py `
      --generate-key `
      --key-file C:\path\to\macos-build.key
 
-   py -3 -I C:\Users\leofo\IdeaProjects\chromaphore-macos-build\tools\stage_patches.py `
-     --source C:\Users\leofo\IdeaProjects\NoDriver4j\chromium-patches\v158 `
+   py -3 -I tools\stage_patches.py `
+     --source C:\path\to\series-export `
      --key-file C:\path\to\macos-build.key
    ```
    `--generate-key` writes 32 random bytes (64 ASCII hex chars, no BOM). Staging copies public patches into `patches/public/` and encrypts each private patch listed in `PUBLIC-EXCLUDE.txt` into `private/NNNN.patch.enc` using OpenSSL `aes-256-cbc` + PBKDF2 (`600000` iterations, `sha256`).
@@ -58,3 +58,7 @@ Builds the macOS (Apple Silicon, `arm64`) version of Chromaphore (patched ungoog
   - `chromaphore-src`, `chromaphore-out-NN`, and the final `.tar.xz.enc` package are stream-encrypted (`openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256`).
   - Post-patch toolchain output, `gn bootstrap`, `gn gen`, `ninja`, `codesign`, and `tar` output are captured to private log files, encrypted, and uploaded as `chromaphore-log-{prepare,build-NN,package}` (even on failure). Public job logs show only numeric ninja progress (`[done/total pct%]`) and final pass/fail status.
 - `set -x` is never used.
+
+## macOS port fixes
+
+`patches/mac-port/*.patch` holds macOS fixes for **public** code that are not yet folded into the series. They are applied after the series, in `prepare` and again at the start of every build chunk, so a resumed run picks up a new fix without recompiling what is already built. A fix that touches private code never goes here: it belongs in the encrypted series.

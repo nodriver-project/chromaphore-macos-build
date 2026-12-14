@@ -228,9 +228,6 @@ if [ ! -f "$SRC_DIR/third_party/widevine/cdm/mac/arm64/libwidevinecdm.dylib" ]; 
   log "Widevine CDM binary absent on runner; setting bundle_widevine_cdm=false"
   sed -i '' 's/^bundle_widevine_cdm=true$/bundle_widevine_cdm=false/' "$OUT_DIR/args.gn"
 fi
-if [ "$SERIES" = "all" ]; then
-  printf '\nis_nodriver_production=false\n' >> "$OUT_DIR/args.gn"
-fi
 
 log "Bootstrapping gn and running gn gen"
 link_system_tools

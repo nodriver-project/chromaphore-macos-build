@@ -19,11 +19,11 @@ key file (`-pass file:...`, never on the command line, stdin, or environment,
 and never printed).
 
 Usage (Windows):
-  py -3 -I C:\\Users\\leofo\\IdeaProjects\\chromaphore-macos-build\\tools\\stage_patches.py ^
+  py -3 -I tools\\stage_patches.py ^
       --generate-key --key-file C:\\path\\to\\macos-build.key
 
-  py -3 -I C:\\Users\\leofo\\IdeaProjects\\chromaphore-macos-build\\tools\\stage_patches.py ^
-      --source C:\\Users\\leofo\\IdeaProjects\\NoDriver4j\\chromium-patches\\v158 ^
+  py -3 -I tools\\stage_patches.py ^
+      --source C:\\path\\to\\series-export ^
       --key-file C:\\path\\to\\macos-build.key
 """
 

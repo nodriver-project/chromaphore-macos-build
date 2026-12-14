@@ -45,7 +45,7 @@ fi
 FRAMEWORK="$APP/Contents/Frameworks/Chromium Framework.framework"
 HELPERS="$FRAMEWORK/Helpers"
 LIBRARIES="$FRAMEWORK/Libraries"
-BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
+BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist" 2>/dev/null)" || die "Could not read a bundle identifier (path withheld)"
 
 sign_adhoc() {
   run_quiet_if_all "codesign" "$PKG_LOG" codesign --sign - --force "$@"
@@ -87,7 +87,7 @@ for helper in "$HELPERS"/*.app; do
     "Chromium Helper.app"|"Chromium Helper (Renderer).app"|"Chromium Helper (GPU).app"|"Chromium Helper (Alerts).app")
       continue ;;
   esac
-  helper_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$helper/Contents/Info.plist")"
+  helper_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$helper/Contents/Info.plist" 2>/dev/null)" || die "Could not read a bundle identifier (path withheld)"
   case "$(basename "$helper")" in
     *Renderer*)
       sign_adhoc --identifier "$helper_id" --options restrict,kill,runtime \
