@@ -18,9 +18,11 @@ import datetime
 import hashlib
 import http.server
 import json
+import os
 import plistlib
 import shutil
 import socketserver
+import stat
 import struct
 import subprocess
 import sys
@@ -1400,7 +1402,8 @@ def test_paste(cdp: CDPClient, session_id: str, mode: str, base_url: str) -> dic
         ]
         saw_ctrl = any(k.get("ctrlKey") for k in key_downs)
         saw_meta = any(k.get("metaKey") for k in key_downs)
-        ok = val == payload and bool(paste_evs) and all(e.get("isTrusted") for e in paste_evs)
+        mod_ok = (saw_meta and not saw_ctrl) if sys.platform == "darwin" else True
+        ok = val == payload and bool(paste_evs) and all(e.get("isTrusted") for e in paste_evs) and mod_ok
         summary = (
             f"arrived={val == payload} (value={val!r}), pasteEvents={len(paste_evs)}, "
             f"ctrlKey={saw_ctrl}, metaKey={saw_meta}"
@@ -1786,18 +1789,22 @@ def test_frame_stream(cdp: CDPClient, session_id: str, mode: str) -> dict[str, A
         )
         started = True
         shm_name = res.get("sharedMemoryName", "")
+        event_name = res.get("eventName", "")
         magic = None
         if shm_name and Path(shm_name).is_file():
             magic = Path(shm_name).read_bytes()[:4].decode("latin-1", errors="replace")
+        fifo_ok = False
+        if event_name and os.path.exists(event_name):
+            fifo_ok = stat.S_ISFIFO(os.stat(event_name).st_mode)
         cdp.call("Page.stopFrameStream", {}, session_id=session_id, timeout=10.0)
         started = False
-        ok = bool(shm_name)
+        ok = bool(shm_name) and magic == "NFRM" and (fifo_ok if sys.platform != "win32" else True)
         return make_result(
             "frame_stream",
             mode,
             "works" if ok else "fails",
-            f"started shm={shm_name}, magic={magic!r}",
-            evidence={"start": res, "magic": magic},
+            f"started shm={shm_name}, magic={magic!r}, fifo={fifo_ok}",
+            evidence={"start": res, "magic": magic, "event_name": event_name, "fifo_ok": fifo_ok},
         )
     except Exception as exc:
         if started:
@@ -2385,7 +2392,41 @@ def test_canvas_text(cdp: CDPClient, session_id: str, mode: str, base_url: str) 
         return make_result("canvas_text_record", mode, classify_error_status(exc), str(exc), error=str(exc))
 
 
-def test_stable_version_lookup(profile_dir: Path, plist_version: str | None) -> dict[str, Any]:
+def _detect_stable_version_platform(app_binary: Path | None) -> str | None:
+    if app_binary is None:
+        return None
+    frameworks_dir = app_binary.parent.parent / "Frameworks"
+    candidates = list(frameworks_dir.rglob("Chromium Framework")) if frameworks_dir.is_dir() else []
+    candidates = [p for p in candidates if p.is_file() and not p.is_symlink()]
+    if not candidates:
+        candidates = [app_binary]
+    prefix = b"versionhistory.googleapis.com/v1/chrome/platforms/"
+    for binary in candidates:
+        try:
+            with binary.open("rb") as fh:
+                tail = b""
+                while True:
+                    chunk = fh.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    buf = tail + chunk
+                    idx = buf.find(prefix)
+                    if idx != -1:
+                        rest = buf[idx + len(prefix) : idx + len(prefix) + 32]
+                        plat = rest.split(b"/", 1)[0].decode("ascii", errors="replace")
+                        if plat:
+                            return plat
+                    tail = buf[-128:]
+        except OSError:
+            continue
+    return None
+
+
+def test_stable_version_lookup(
+    profile_dir: Path,
+    plist_version: str | None,
+    app_binary: Path | None = None,
+) -> dict[str, Any]:
     releases_path = Path.home() / "Library" / "Application Support" / "Served Chrome Releases"
     reported_path = profile_dir / "Reported Chrome Version"
     releases_data = None
@@ -2399,12 +2440,13 @@ def test_stable_version_lookup(profile_dir: Path, plist_version: str | None) -> 
         reported_text = reported_path.read_text(encoding="utf-8", errors="replace").strip()
 
     count = len((releases_data or {}).get("releases", [])) if isinstance(releases_data, dict) else 0
-    # Note: 0034-stable-version.patch hardcodes platforms/win64/, so even if a file is written,
-    # record whether it exists and note the win64 URL caveat.
-    ok = releases_path.is_file() and count > 0
+    platform = _detect_stable_version_platform(app_binary)
+    platform_ok = platform in (None, "mac_arm64", "mac")
+    ok = releases_path.is_file() and count > 0 and platform_ok
     summary = (
         f"Served Chrome Releases exists={releases_path.is_file()} ({count} releases), "
-        f"Reported Chrome Version={reported_text!r}, appVersion={plist_version!r} (patch queries win64)"
+        f"Reported Chrome Version={reported_text!r}, appVersion={plist_version!r}, "
+        f"platform={platform!r}"
     )
     return make_result(
         "stable_version_lookup",
@@ -2419,8 +2461,17 @@ def test_stable_version_lookup(profile_dir: Path, plist_version: str | None) -> 
             "reported_path": str(reported_path),
             "reported_version": reported_text,
             "app_plist_version": plist_version,
+            "queried_platform": platform,
         },
-        error=None if ok else "Served Chrome Releases not written (no matching v158 stable release or fetch failed)",
+        error=(
+            None
+            if ok
+            else (
+                f"Expected mac_arm64/mac stable-version platform, found {platform!r}"
+                if not platform_ok
+                else "Served Chrome Releases not written (no matching v158 stable release or fetch failed)"
+            )
+        ),
     )
 
 
@@ -2609,6 +2660,7 @@ def run_mode_suite(
     profile_dir: Path | None = None,
     plist_version: str | None = None,
     browser_version: str | None = None,
+    app_binary: Path | None = None,
     skip_external_https: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
@@ -2643,7 +2695,7 @@ def run_mode_suite(
     results.append(test_print_preview_cancel(cdp, mode, base_url))
     results.append(test_canvas_text(cdp, session_id, mode, base_url))
     if mode == "headless" and profile_dir is not None:
-        results.append(test_stable_version_lookup(profile_dir, plist_version))
+        results.append(test_stable_version_lookup(profile_dir, plist_version, app_binary))
     return results
 
 
@@ -2711,6 +2763,7 @@ def launch_and_run_mode(
             profile_dir=profile_dir,
             plist_version=plist_version,
             browser_version=version_info.get("Browser"),
+            app_binary=app_binary,
         )
         return True, launch_info, results
     except Exception as exc:

@@ -1,0 +1,23 @@
+diff --git a/third_party/blink/renderer/modules/speech/speech_synthesis.cc b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+index fd18e56..c92caae 100644
+--- a/third_party/blink/renderer/modules/speech/speech_synthesis.cc
++++ b/third_party/blink/renderer/modules/speech/speech_synthesis.cc
+@@ -99,9 +99,18 @@ void SpeechSynthesis::AppendVoices(
+ void SpeechSynthesis::OnSetVoiceList(
+     Vector<mojom::blink::SpeechSynthesisVoicePtr> mojom_voices) {
+   voice_list_.clear();
++#if BUILDFLAG(IS_MAC)
++  // browser: keep macOS's own voices, plus Google's network voices while the
++  // brand spoof is active (real Chrome on macOS lists both).
++  for (auto& mojom_voice : mojom_voices) {
++    voice_list_.push_back(
++        MakeGarbageCollected<SpeechSynthesisVoice>(std::move(mojom_voice)));
++  }
++#else
+   // browser: the real voices are replaced by the fixed list, plus the Google
+   // network voices while the brand spoof is active.
+   AppendVoices(browser::DefaultLocalVoices());
++#endif
+   if (browser::BrandSpoofActive()) {
+     AppendVoices(browser::GoogleRemoteVoices());
+   }

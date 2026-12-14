@@ -1,0 +1,79 @@
+diff --git a/content/browser/devtools/devtools_frame_stream.cc b/content/browser/devtools/devtools_frame_stream.cc
+index 069197c..02d1fde 100644
+--- a/content/browser/devtools/devtools_frame_stream.cc
++++ b/content/browser/devtools/devtools_frame_stream.cc
+@@ -29,7 +29,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -74,8 +74,8 @@ DevToolsFrameStream::~DevToolsFrameStream() {
+ std::string DevToolsFrameStream::Start(const viz::FrameSinkId& frame_sink_id,
+                                        const gfx::Size& max_size,
+                                        int max_fps) {
+-#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX)
+-  return "Frame streams are only available on Windows and Linux.";
++#if !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MAC)
++  return "Frame streams are only available on Windows, Linux, and macOS.";
+ #else
+   if (view_) {
+     return "A frame stream is already running in this session.";
+@@ -135,10 +135,10 @@ std::string DevToolsFrameStream::Start(const viz::FrameSinkId& frame_sink_id,
+     Release();
+     return "Could not create the frame event.";
+   }
+-#elif BUILDFLAG(IS_LINUX)
+-  // On Linux the section is a file in the shared-memory directory and the
+-  // event a FIFO beside it, both owner-only; their paths are the names the
+-  // viewer opens.
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
++  // On Linux and macOS the section is a file in the shared-memory temp
++  // directory and the event a FIFO beside it, both owner-only; their paths are
++  // the names the viewer opens.
+   base::FilePath shm_dir;
+   if (!base::GetShmemTempDir(/*executable=*/false, &shm_dir)) {
+     return "Could not create the frame section.";
+@@ -333,7 +333,7 @@ void DevToolsFrameStream::OnFrame(scoped_refptr<media::VideoFrame> frame) {
+ 
+ #if BUILDFLAG(IS_WIN)
+   ::SetEvent(event_.get());
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+   // A full FIFO means the viewer is behind; it reads the newest frame when
+   // it catches up, so the byte is not needed.
+   const char ready = 1;
+@@ -351,7 +351,7 @@ void DevToolsFrameStream::Release() {
+   }
+   event_.Close();
+   mapping_.Close();
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+   if (view_) {
+     munmap(view_.get(), view_size_);
+   }
+diff --git a/content/browser/devtools/devtools_frame_stream.h b/content/browser/devtools/devtools_frame_stream.h
+index b66dbce..60e8fa9 100644
+--- a/content/browser/devtools/devtools_frame_stream.h
++++ b/content/browser/devtools/devtools_frame_stream.h
+@@ -23,7 +23,7 @@
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "base/win/scoped_handle.h"
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+ #include "base/files/scoped_file.h"
+ #endif
+ 
+@@ -132,7 +132,7 @@ class CONTENT_EXPORT DevToolsFrameStream {
+ #if BUILDFLAG(IS_WIN)
+   base::win::ScopedHandle mapping_;
+   base::win::ScopedHandle event_;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
+   // The section's file and the FIFO signalled after each frame; their
+   // paths are |section_name_| and |event_name_|.
+   base::ScopedFD section_fd_;

@@ -1,0 +1,38 @@
+diff --git a/chrome/browser/stable_version/stable_version.cc b/chrome/browser/stable_version/stable_version.cc
+index eddf43c..b4c00dc 100644
+--- a/chrome/browser/stable_version/stable_version.cc
++++ b/chrome/browser/stable_version/stable_version.cc
+@@ -27,6 +27,7 @@
+ #include "base/values.h"
+ #include "base/version.h"
+ #include "base/version_info/version_info.h"
++#include "build/build_config.h"
+ #include "chrome/common/chrome_paths_internal.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "components/browser/browser_switches.h"
+@@ -40,11 +41,23 @@ namespace stable_version {
+ 
+ namespace {
+ 
+-// Chrome's public release history: every Windows 64-bit stable release that
+-// is served now, with the share of installs each is rolled out to.
++// Chrome's public release history: every stable release that is served now
++// for this platform, with the share of installs each is rolled out to.
++#if BUILDFLAG(IS_MAC)
++#if defined(ARCH_CPU_ARM64)
++constexpr char kReleasesUrl[] =
++    "https://versionhistory.googleapis.com/v1/chrome/platforms/mac_arm64/"
++    "channels/stable/versions/all/releases?filter=endtime=none";
++#else
++constexpr char kReleasesUrl[] =
++    "https://versionhistory.googleapis.com/v1/chrome/platforms/mac/"
++    "channels/stable/versions/all/releases?filter=endtime=none";
++#endif
++#else
+ constexpr char kReleasesUrl[] =
+     "https://versionhistory.googleapis.com/v1/chrome/platforms/win64/"
+     "channels/stable/versions/all/releases?filter=endtime=none";
++#endif
+ 
+ // The machine-wide list, beside the default user data directory, and the
+ // version a profile last reported, in its own user data directory.

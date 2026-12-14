@@ -1,0 +1,114 @@
+diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browser/devtools/protocol/input_handler.cc
+index cdbc2da..4cc270e 100644
+--- a/content/browser/devtools/protocol/input_handler.cc
++++ b/content/browser/devtools/protocol/input_handler.cc
+@@ -39,6 +39,7 @@
+ #include "base/timer/timer.h"
+ #include "base/trace_event/trace_event.h"
+ #include "base/types/expected.h"
++#include "build/build_config.h"
+ #include "components/browser/browser_switches.h"
+ #include "components/browser/movement_persona.h"
+ #include "components/input/render_widget_host_input_event_router.h"
+@@ -752,7 +753,11 @@ bool ValidClickCount(int clicks) {
+ 
+ // The modifier keys as the protocol gives them, a bit each: Alt=1, Ctrl=2,
+ // Meta=4 and Shift=8.
+-constexpr int kCtrlModifierBit = 2;
++#if BUILDFLAG(IS_MAC)
++constexpr int kPasteModifierBit = 4;
++#else
++constexpr int kPasteModifierBit = 2;
++#endif
+ constexpr int kAllModifierBits = 15;
+ 
+ // Whether `modifiers` holds none but those bits.
+@@ -3168,7 +3173,7 @@ void InputHandler::StartPaste(std::string text,
+   // browser: what the paste leads to is watched from here.
+   base::WeakPtr<ActionOutcomeWatch> watch = OutcomeWatch()->GetWeakPtr();
+   const int action_id = watch->ArmKeys(widget_host, follow_navigation);
+-  StartChordSession(kCtrlModifierBit, "v", /*phase=*/0, speed_multiplier,
++  StartChordSession(kPasteModifierBit, "v", /*phase=*/0, speed_multiplier,
+                     base::BindOnce(&InputHandler::OnPasteChordFinished,
+                                    weak_factory_.GetWeakPtr(), watch, action_id,
+                                    std::move(text), read_back, before_root,
+diff --git a/content/browser/devtools/protocol/keyboard_typing_session.cc b/content/browser/devtools/protocol/keyboard_typing_session.cc
+index fedbb46..1726a65 100644
+--- a/content/browser/devtools/protocol/keyboard_typing_session.cc
++++ b/content/browser/devtools/protocol/keyboard_typing_session.cc
+@@ -21,6 +21,7 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/delay_policy.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "build/build_config.h"
+ #include "components/browser/movement_persona.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "content/browser/renderer_host/input/lock_key_event_flags.h"
+@@ -33,6 +34,7 @@
+ #include "content/public/browser/web_contents_observer.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+ #include "third_party/blink/public/common/input/web_keyboard_event.h"
++#include "third_party/blink/public/mojom/input/input_handler.mojom.h"
+ #include "ui/events/blink/blink_event_util.h"
+ #include "ui/events/keycodes/dom/keycode_converter.h"
+ #include "ui/latency/latency_info.h"
+@@ -53,6 +55,9 @@ constexpr ModifierBit kModifierBits[] = {
+     {4, blink::WebInputEvent::kMetaKey},
+     {8, blink::WebInputEvent::kShiftKey},
+ };
++#if BUILDFLAG(IS_MAC)
++constexpr int kModMeta = 4;
++#endif
+ constexpr int kModShift = 8;
+ // Alt, Ctrl or Meta: with any of these down a key is a command, not text.
+ constexpr int kModCommand = 1 | 2 | 4;
+@@ -2398,10 +2403,47 @@ base::TimeTicks KeyboardTypingSession::SendEvent(const ScheduledEvent& ev,
+     std::ranges::copy(ev.text, event.text.begin());
+     std::ranges::copy(ev.text, event.unmodified_text.begin());
+   }
++  std::vector<blink::mojom::EditCommandPtr> edit_commands;
++#if BUILDFLAG(IS_MAC)
++  // On macOS, Blink leaves Cmd+C/V/X/A/Z to AppKit menu key equivalents rather
++  // than EditingBehavior::InterpretKeyEvent, so synthetic chords need the edit
++  // command attached to the keydown to match a person's shortcut.
++  if (!ev.is_key_up) {
++    if (ev.modifiers == kModMeta) {
++      switch (ev.windows_vkey) {
++        case 'C':
++          edit_commands.push_back(blink::mojom::EditCommand::New("Copy", ""));
++          break;
++        case 'V':
++          edit_commands.push_back(blink::mojom::EditCommand::New("Paste", ""));
++          break;
++        case 'X':
++          edit_commands.push_back(blink::mojom::EditCommand::New("Cut", ""));
++          break;
++        case 'A':
++          edit_commands.push_back(
++              blink::mojom::EditCommand::New("SelectAll", ""));
++          break;
++        case 'Z':
++          edit_commands.push_back(blink::mojom::EditCommand::New("Undo", ""));
++          break;
++        default:
++          break;
++      }
++    } else if (ev.modifiers == (kModMeta | kModShift)) {
++      if (ev.windows_vkey == 'V') {
++        edit_commands.push_back(
++            blink::mojom::EditCommand::New("PasteAndMatchStyle", ""));
++      } else if (ev.windows_vkey == 'Z') {
++        edit_commands.push_back(blink::mojom::EditCommand::New("Redo", ""));
++      }
++    }
++  }
++#endif
+   // browser: noted before it goes: the forward may end the session.
+   NoteSent(ev, stamp, released);
+-  widget_host_->ForwardKeyboardEventWithCommands(
+-      event, ui::LatencyInfo(), std::vector<blink::mojom::EditCommandPtr>());
++  widget_host_->ForwardKeyboardEventWithCommands(event, ui::LatencyInfo(),
++                                                 std::move(edit_commands));
+   return stamp;
+ }
+ 
