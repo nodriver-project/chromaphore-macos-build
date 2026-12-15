@@ -1,5 +1,30 @@
+diff --git a/chrome/browser/headless/headless_mode_platform.h b/chrome/browser/headless/headless_mode_platform.h
+index b53b3b8..fd4557c 100644
+--- a/chrome/browser/headless/headless_mode_platform.h
++++ b/chrome/browser/headless/headless_mode_platform.h
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
+ 
+ #ifndef CHROME_BROWSER_HEADLESS_HEADLESS_MODE_PLATFORM_H_
+@@ -12,6 +13,12 @@ namespace headless {
+ // Performs platform specific headless mode initialization.
+ void InitializePlatform();
+ 
++#if BUILDFLAG(IS_MAC)
++// Returns true if InitializePlatform() populated --screen-info from the host
++// display (as opposed to an explicit --screen-info passed by the caller).
++bool IsScreenInfoFromHostParity();
++#endif
++
+ }  // namespace headless
+ 
+ #endif  // CHROME_BROWSER_HEADLESS_HEADLESS_MODE_PLATFORM_H_
 diff --git a/chrome/browser/headless/headless_mode_platform_mac.mm b/chrome/browser/headless/headless_mode_platform_mac.mm
-index 32d85d6..24c960d 100644
+index 32d85d6..b8be8f0 100644
 --- a/chrome/browser/headless/headless_mode_platform_mac.mm
 +++ b/chrome/browser/headless/headless_mode_platform_mac.mm
 @@ -6,11 +6,20 @@
@@ -23,10 +48,12 @@ index 32d85d6..24c960d 100644
  
  namespace headless {
  
-@@ -23,14 +32,131 @@ void PreventDockIconAndMenu() {
+@@ -23,14 +32,138 @@ void PreventDockIconAndMenu() {
    TransformProcessType(&psn, kProcessTransformToBackgroundApplication);
  }
  
++bool g_screen_info_from_host_parity = false;
++
 +// Mirrors headed macOS display metrics into --screen-info (which expects
 +// physical pixels and pixel work-area insets) and starts maximized so headless
 +// reports the machine's real screen, scale factor, available area and window
@@ -136,6 +163,7 @@ index 32d85d6..24c960d 100644
 +          width_px, height_px, left_px, top_px, right_px, bottom_px,
 +          color_depth, base::NumberToString(scale).c_str(),
 +          is_internal ? "true" : "false"));
++  g_screen_info_from_host_parity = true;
 +
 +  if (!command_line.HasSwitch(::switches::kWindowSize) &&
 +      !command_line.HasSwitch(::switches::kWindowPosition)) {
@@ -145,6 +173,10 @@ index 32d85d6..24c960d 100644
 +
  }  // namespace
  
++bool IsScreenInfoFromHostParity() {
++  return g_screen_info_from_host_parity;
++}
++
  void InitializePlatform() {
 -  const base::CommandLine& command_line =
 +  base::CommandLine& command_line =
