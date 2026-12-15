@@ -7,6 +7,12 @@ on:
         description: Workflow run ID containing the encrypted chromaphore-macos-arm64-all package
         required: true
         type: string
+      script:
+        description: Number of the staged private script to run
+        required: false
+        default: '0004'
+        type: choice
+        options: ['0004', '0006']
 
 permissions:
   contents: read
@@ -64,6 +70,7 @@ jobs:
           PRIVATE_OUT_ROOT: ${{ runner.temp }}/private-out
           PRIVATE_WORK_DIR: ${{ runner.temp }}/private-work
           RUN_ID: ${{ inputs.run_id }}
+          SCRIPT_NO: ${{ inputs.script }}
         run: |
           set -euo pipefail
           source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
@@ -110,7 +117,7 @@ jobs:
           fi
           rm -f "$enc_pkg" "$ARTIFACT_IN_DIR/SHA256SUMS.txt"
 
-          for n in 0004 0005; do
+          for n in "$SCRIPT_NO" 0005; do
             [ -f "$GITHUB_WORKSPACE/private/test/$n.enc" ] || die "Private script is not staged"
             if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
                  -pass "file:$KEY_FILE" -in "$GITHUB_WORKSPACE/private/test/$n.enc" -out "$PRIVATE_WORK_DIR/$n.mjs" </dev/null 2>>"$DECRYPT_LOG"; then
@@ -121,7 +128,7 @@ jobs:
 
           script_rc=0
           env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u KEY_FILE \
-            node "$PRIVATE_WORK_DIR/0004.mjs" \
+            node "$PRIVATE_WORK_DIR/$SCRIPT_NO.mjs" \
             "--tool=$PRIVATE_WORK_DIR/0005.mjs" \
             "--app=$PRIVATE_APP_DIR" \
             "--out=$PRIVATE_OUT_ROOT/report/private" \
