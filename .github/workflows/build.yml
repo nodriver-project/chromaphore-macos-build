@@ -133,7 +133,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_01
-    if: ${{ needs.build_01.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_01.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -154,7 +154,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_02
-    if: ${{ needs.build_02.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_02.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -175,7 +175,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_03
-    if: ${{ needs.build_03.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_03.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -196,7 +196,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_04
-    if: ${{ needs.build_04.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_04.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -217,7 +217,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_05
-    if: ${{ needs.build_05.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_05.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -238,7 +238,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_06
-    if: ${{ needs.build_06.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_06.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -259,7 +259,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_07
-    if: ${{ needs.build_07.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_07.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -280,7 +280,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_08
-    if: ${{ needs.build_08.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_08.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -301,7 +301,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_09
-    if: ${{ needs.build_09.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_09.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -322,7 +322,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_10
-    if: ${{ needs.build_10.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_10.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -343,7 +343,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_11
-    if: ${{ needs.build_11.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_11.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -364,7 +364,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_12
-    if: ${{ needs.build_12.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_12.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -385,7 +385,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_13
-    if: ${{ needs.build_13.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_13.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -406,7 +406,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_14
-    if: ${{ needs.build_14.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_14.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
@@ -427,7 +427,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 360
     needs: build_15
-    if: ${{ needs.build_15.outputs.status == 'running' }}
+    if: ${{ !failure() && !cancelled() && needs.build_15.outputs.status == 'running' }}
     outputs:
       status: ${{ steps.chunk.outputs.status }}
       out_artifact: ${{ steps.chunk.outputs.out_artifact }}
