@@ -1,0 +1,224 @@
+name: Run a staged private script (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Workflow run ID containing the encrypted chromaphore-macos-arm64-all package
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run-private:
+    name: Run staged private script
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+
+      - name: Download encrypted package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: chromaphore-macos-arm64-all
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/artifact-in
+
+      - name: Stage build key file
+        shell: bash
+        env:
+          MACOS_BUILD_KEY: ${{ secrets.MACOS_BUILD_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${MACOS_BUILD_KEY:-}" ] || { echo "ERROR: SERIES=all requires MACOS_BUILD_KEY secret" >&2; exit 1; }
+          key_file="$RUNNER_TEMP/macos-build.key"
+          umask 077
+          printf '%s\n' "$MACOS_BUILD_KEY" | tr -d '\r' > "$key_file"
+          chmod 600 "$key_file"
+          unset MACOS_BUILD_KEY
+          key_len="$(tr -d '\r\n' < "$key_file" | wc -c | tr -d ' ')"
+          if [ "$key_len" -lt 32 ]; then
+            rm -f "$key_file"
+            echo "ERROR: MACOS_BUILD_KEY must be at least 32 bytes" >&2
+            exit 1
+          fi
+
+      - name: Decrypt package and run the private script
+        id: run_tests
+        shell: bash
+        env:
+          SERIES: all
+          KEY_FILE: ${{ runner.temp }}/macos-build.key
+          ARTIFACT_IN_DIR: ${{ runner.temp }}/artifact-in
+          PRIVATE_APP_DIR: ${{ runner.temp }}/private-app
+          PRIVATE_OUT_ROOT: ${{ runner.temp }}/private-out
+          PRIVATE_WORK_DIR: ${{ runner.temp }}/private-work
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
+          require_key_if_all
+
+          umask 077
+          rm -rf "$PRIVATE_APP_DIR" "$PRIVATE_OUT_ROOT" "$PRIVATE_WORK_DIR"
+          mkdir -p \
+            "$PRIVATE_APP_DIR" \
+            "$PRIVATE_OUT_ROOT/report/smoke" \
+            "$PRIVATE_OUT_ROOT/report/features" \
+            "$PRIVATE_OUT_ROOT/report/private" \
+            "$PRIVATE_OUT_ROOT/report/logs" \
+            "$PRIVATE_WORK_DIR"
+          chmod 700 \
+            "$PRIVATE_APP_DIR" \
+            "$PRIVATE_OUT_ROOT" \
+            "$PRIVATE_OUT_ROOT/report" \
+            "$PRIVATE_OUT_ROOT/report/smoke" \
+            "$PRIVATE_OUT_ROOT/report/features" \
+            "$PRIVATE_OUT_ROOT/report/private" \
+            "$PRIVATE_OUT_ROOT/report/logs" \
+            "$PRIVATE_WORK_DIR"
+
+          PRIVATE_LOG_DIR="$PRIVATE_OUT_ROOT/report/logs"
+          DECRYPT_LOG="$PRIVATE_LOG_DIR/decrypt.log"
+
+          [ -f "$ARTIFACT_IN_DIR/SHA256SUMS.txt" ] || die "SHA256SUMS.txt missing from package artifact"
+          if ! (cd "$ARTIFACT_IN_DIR" && shasum -a 256 -c SHA256SUMS.txt >>"$DECRYPT_LOG" 2>&1); then
+            die "Package checksum verification failed"
+          fi
+
+          shopt -s nullglob
+          enc_pkgs=("$ARTIFACT_IN_DIR"/*.tar.xz.enc)
+          shopt -u nullglob
+          [ "${#enc_pkgs[@]}" -eq 1 ] || die "Expected exactly one .tar.xz.enc in package artifact"
+          enc_pkg="${enc_pkgs[0]}"
+
+          OPENSSL_BIN="$(select_openssl)"
+          if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+               -pass "file:$KEY_FILE" -in "$enc_pkg" 2>>"$DECRYPT_LOG" \
+               | tar -C "$PRIVATE_APP_DIR" -xJf - >>"$DECRYPT_LOG" 2>&1; then
+            die "Failed to decrypt and unpack package"
+          fi
+          rm -f "$enc_pkg" "$ARTIFACT_IN_DIR/SHA256SUMS.txt"
+
+          for n in 0004 0005; do
+            [ -f "$GITHUB_WORKSPACE/private/test/$n.enc" ] || die "Private script is not staged"
+            if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+                 -pass "file:$KEY_FILE" -in "$GITHUB_WORKSPACE/private/test/$n.enc" -out "$PRIVATE_WORK_DIR/$n.mjs" </dev/null 2>>"$DECRYPT_LOG"; then
+              die "Failed to decrypt private script"
+            fi
+          done
+          xattr -cr "$PRIVATE_APP_DIR" >>"$DECRYPT_LOG" 2>&1 || true
+
+          script_rc=0
+          env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u KEY_FILE \
+            node "$PRIVATE_WORK_DIR/0004.mjs" \
+            "--tool=$PRIVATE_WORK_DIR/0005.mjs" \
+            "--app=$PRIVATE_APP_DIR" \
+            "--out=$PRIVATE_OUT_ROOT/report/private" \
+            >"$PRIVATE_LOG_DIR/private.stdout.log" \
+            2>"$PRIVATE_LOG_DIR/private.stderr.log" || script_rc=$?
+          echo "private script finished"
+          grep -E '^private checks: [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped$' "$PRIVATE_LOG_DIR/private.stdout.log" | tail -1 || echo "private checks: no summary"
+
+          launch_ok="false"
+          [ "$script_rc" -ne 0 ] || launch_ok="true"
+          printf 'launch_ok=%s\n' "$launch_ok" >> "$GITHUB_OUTPUT"
+
+      - name: Pack encrypted test report
+        if: ${{ always() }}
+        shell: bash
+        env:
+          SERIES: all
+          KEY_FILE: ${{ runner.temp }}/macos-build.key
+          PRIVATE_APP_DIR: ${{ runner.temp }}/private-app
+          PRIVATE_OUT_ROOT: ${{ runner.temp }}/private-out
+          PRIVATE_WORK_DIR: ${{ runner.temp }}/private-work
+          REPORT_OUT_DIR: ${{ runner.temp }}/report-out
+        run: |
+          set -euo pipefail
+          cleanup_private() {
+            local app_dir="$PRIVATE_APP_DIR" app_real="$PRIVATE_APP_DIR"
+            if [ -d "$app_dir" ]; then
+              app_real="$(cd "$app_dir" 2>/dev/null && pwd -P || printf '%s' "$app_dir")"
+            fi
+            local pids=() pid comm
+            while read -r pid comm; do
+              [ -n "$pid" ] && [ -n "$comm" ] || continue
+              [ "$pid" = "$$" ] && continue
+              case "$comm" in
+                "$app_dir"/*|"$app_real"/*) pids+=("$pid") ;;
+              esac
+            done < <(ps -axo pid=,comm= 2>/dev/null || true)
+            if [ "${#pids[@]}" -gt 0 ]; then
+              kill "${pids[@]}" >/dev/null 2>&1 || true
+              sleep 2
+              kill -9 "${pids[@]}" >/dev/null 2>&1 || true
+            fi
+            rm -rf \
+              "$KEY_FILE" \
+              "$PRIVATE_APP_DIR" \
+              "$PRIVATE_OUT_ROOT" \
+              "$PRIVATE_WORK_DIR"
+          }
+          trap cleanup_private EXIT
+          if [ -d "$PRIVATE_OUT_ROOT/report" ] && [ -f "$KEY_FILE" ]; then
+            command -v zstd >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet zstd
+            source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
+            pack_dir "$PRIVATE_OUT_ROOT" "report" "$REPORT_OUT_DIR" "test-report-all"
+          fi
+
+      - name: Upload encrypted test report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: test-report-all
+          path: ${{ runner.temp }}/report-out
+          retention-days: 10
+          compression-level: 0
+          if-no-files-found: warn
+
+      - name: Clean up unpacked app, plain output, and key file
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          app_dir="$RUNNER_TEMP/private-app"
+          app_real="$app_dir"
+          if [ -d "$app_dir" ]; then
+            app_real="$(cd "$app_dir" 2>/dev/null && pwd -P || printf '%s' "$app_dir")"
+          fi
+          pids=()
+          while read -r pid comm; do
+            [ -n "$pid" ] && [ -n "$comm" ] || continue
+            [ "$pid" = "$$" ] && continue
+            case "$comm" in
+              "$app_dir"/*|"$app_real"/*) pids+=("$pid") ;;
+            esac
+          done < <(ps -axo pid=,comm= 2>/dev/null || true)
+          if [ "${#pids[@]}" -gt 0 ]; then
+            kill "${pids[@]}" >/dev/null 2>&1 || true
+            sleep 2
+            kill -9 "${pids[@]}" >/dev/null 2>&1 || true
+          fi
+          rm -rf \
+            "$RUNNER_TEMP/private-app" \
+            "$RUNNER_TEMP/private-out" \
+            "$RUNNER_TEMP/private-work" \
+            "$RUNNER_TEMP/artifact-in" \
+            "$RUNNER_TEMP/macos-build.key"
+
+      - name: Fail job if tests failed
+        if: ${{ steps.run_tests.outputs.launch_ok != 'true' }}
+        shell: bash
+        run: |
+          echo "Private test run failed (details in encrypted test-report-all artifact)" >&2
+          exit 1
