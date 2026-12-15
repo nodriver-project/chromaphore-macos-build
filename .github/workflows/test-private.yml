@@ -75,6 +75,7 @@ jobs:
             "$PRIVATE_APP_DIR" \
             "$PRIVATE_OUT_ROOT/report/smoke" \
             "$PRIVATE_OUT_ROOT/report/features" \
+            "$PRIVATE_OUT_ROOT/report/private" \
             "$PRIVATE_OUT_ROOT/report/logs" \
             "$PRIVATE_WORK_DIR"
           chmod 700 \
@@ -83,6 +84,7 @@ jobs:
             "$PRIVATE_OUT_ROOT/report" \
             "$PRIVATE_OUT_ROOT/report/smoke" \
             "$PRIVATE_OUT_ROOT/report/features" \
+            "$PRIVATE_OUT_ROOT/report/private" \
             "$PRIVATE_OUT_ROOT/report/logs" \
             "$PRIVATE_WORK_DIR"
 
@@ -164,15 +166,64 @@ jobs:
             2>"$PRIVATE_LOG_DIR/features.stderr.log" || features_rc=$?
           echo "feature test finished"
 
+          private_rc=0
+          private_ran="false"
+          private_script_enc="$GITHUB_WORKSPACE/private/test/0002.enc"
+          private_data_enc="$GITHUB_WORKSPACE/private/test/0003.enc"
+          if [ -f "$private_script_enc" ]; then
+            private_script="$PRIVATE_WORK_DIR/private-test.py"
+            if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+                 -pass "file:$KEY_FILE" -in "$private_script_enc" -out "$private_script" </dev/null 2>>"$DECRYPT_LOG"; then
+              die "Failed to decrypt private test script"
+            fi
+            chmod 600 "$private_script"
+
+            private_data=""
+            private_data_args=()
+            if [ -f "$private_data_enc" ]; then
+              private_data="$PRIVATE_WORK_DIR/private-test-data.jsonl"
+              if ! "$OPENSSL_BIN" enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 \
+                   -pass "file:$KEY_FILE" -in "$private_data_enc" -out "$private_data" </dev/null 2>>"$DECRYPT_LOG"; then
+                rm -f "$private_script"
+                die "Failed to decrypt private test data"
+              fi
+              chmod 600 "$private_data"
+              private_data_args=("--data-file" "$private_data")
+            fi
+
+            private_ran="true"
+            env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u GITHUB_STATE -u KEY_FILE \
+              python3 "$private_script" \
+              --unpacked-dir "$PRIVATE_APP_DIR" \
+              --output-dir "$PRIVATE_OUT_ROOT/report/private" \
+              --scripts-dir "$GITHUB_WORKSPACE/.github/scripts" \
+              --run-id "$RUN_ID" \
+              --artifact-name "chromaphore-macos-arm64-all" \
+              "${private_data_args[@]+"${private_data_args[@]}"}" \
+              "${hostile_args[@]+"${hostile_args[@]}"}" \
+              >"$PRIVATE_LOG_DIR/private.stdout.log" \
+              2>"$PRIVATE_LOG_DIR/private.stderr.log" || private_rc=$?
+            rm -f "$private_script"
+            if [ -n "$private_data" ]; then
+              rm -f "$private_data"
+            fi
+            echo "private test finished"
+          fi
+
           python3 - \
             "$PRIVATE_OUT_ROOT/report/smoke/smoke-report.json" \
-            "$PRIVATE_OUT_ROOT/report/features/features-report.json" <<'PYEOF'
+            "$PRIVATE_OUT_ROOT/report/features/features-report.json" \
+            "$PRIVATE_LOG_DIR/private.stdout.log" \
+            "$private_ran" <<'PYEOF'
           import json
+          import re
           import sys
           from pathlib import Path
 
           smoke_path = Path(sys.argv[1])
           features_path = Path(sys.argv[2])
+          private_stdout_path = Path(sys.argv[3])
+          private_ran = sys.argv[4] == "true"
 
           if smoke_path.is_file():
               try:
@@ -216,10 +267,25 @@ jobs:
                   print("features: unreadable report")
           else:
               print("features: no report")
+
+          if not private_ran:
+              print("private checks: not staged")
+          elif private_stdout_path.is_file():
+              try:
+                  lines = [ln.strip() for ln in private_stdout_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                  last_line = lines[-1] if lines else ""
+                  if re.fullmatch(r"private checks: [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped", last_line):
+                      print(last_line)
+                  else:
+                      print("private checks: no summary")
+              except Exception:
+                  print("private checks: no summary")
+          else:
+              print("private checks: no summary")
           PYEOF
 
           launch_ok="false"
-          if [ "$smoke_rc" -eq 0 ] && [ "$features_rc" -eq 0 ]; then
+          if [ "$smoke_rc" -eq 0 ] && [ "$features_rc" -eq 0 ] && [ "$private_rc" -eq 0 ]; then
             launch_ok="true"
           fi
           printf 'launch_ok=%s\n' "$launch_ok" >> "$GITHUB_OUTPUT"
@@ -306,9 +372,9 @@ jobs:
             "$RUNNER_TEMP/artifact-in" \
             "$RUNNER_TEMP/macos-build.key"
 
-      - name: Fail job if browser could not be launched
+      - name: Fail job if tests failed
         if: ${{ steps.run_tests.outputs.launch_ok != 'true' }}
         shell: bash
         run: |
-          echo "Browser failed to launch (details in encrypted test-report-all artifact)" >&2
+          echo "Private test run failed (details in encrypted test-report-all artifact)" >&2
           exit 1
