@@ -9,7 +9,7 @@ Runs:
      Chromaphore custom DevTools method surface checks.
   3. Headed launch (no --headless), /json/version, data URL load,
      Page.captureScreenshot, and full-desktop screencapture -x.
-  4. chromedriver WebDriver session against Chromium.app in headless mode.
+  4. chromedriver WebDriver session against the browser .app in headless mode.
   5. Cleanup of tracked PIDs only, crash-report collection from
      ~/Library/Logs/DiagnosticReports, and writing smoke-report.json +
      smoke-report.md.
@@ -56,7 +56,7 @@ DATA_PAGE_HTML = (
     "</style></head>"
     "<body>"
     "<h1>Chromaphore macOS Smoke Test</h1>"
-    "<p>Packaged Chromium.app launch verification.</p>"
+    "<p>Packaged macOS browser .app launch verification.</p>"
     "</body></html>"
 )
 DATA_PAGE_URL = "data:text/html;charset=utf-8," + urllib.parse.quote(DATA_PAGE_HTML)
@@ -137,6 +137,60 @@ ENV_PROBE_JS = r"""
   };
 })()
 """
+
+
+def find_mac_app_bundle(parent_dir: Path) -> tuple[Path | None, str | None]:
+    """Locate the single browser .app bundle directly inside parent_dir."""
+    if not parent_dir.is_dir():
+        return None, f"Directory does not exist: {parent_dir}"
+    apps = sorted(p for p in parent_dir.glob("*.app") if p.is_dir())
+    if not apps:
+        return None, f"No browser .app bundle found in {parent_dir}"
+    if len(apps) > 1:
+        names = [p.name for p in apps]
+        return None, f"Expected exactly one browser .app bundle in {parent_dir}, found {len(apps)}: {names}"
+    return apps[0], None
+
+
+def read_mac_app_info(app_dir: Path) -> tuple[Path | None, dict[str, Any], str | None]:
+    """Read Info.plist metadata and resolve Contents/MacOS/<CFBundleExecutable>."""
+    plist_path = app_dir / "Contents" / "Info.plist"
+    executable_name = app_dir.stem
+    info: dict[str, Any] = {"app_name": app_dir.name}
+    try:
+        with open(plist_path, "rb") as f:
+            plist_data = plistlib.load(f)
+        version = plist_data.get("CFBundleShortVersionString")
+        bundle_id = plist_data.get("CFBundleIdentifier")
+        executable_name = plist_data.get("CFBundleExecutable") or app_dir.stem
+        info.update({
+            "passed": bool(version and bundle_id),
+            "version": version,
+            "bundle_id": bundle_id,
+            "executable": executable_name,
+        })
+    except Exception as exc:
+        info["passed"] = False
+        info["error"] = str(exc)
+    app_binary = app_dir / "Contents" / "MacOS" / executable_name
+    if not app_binary.is_file():
+        return None, info, f"App binary not found at {app_binary}"
+    return app_binary, info, None
+
+
+def find_mac_framework_binaries(app_binary: Path) -> list[Path]:
+    """Locate the browser Framework binary inside <app>/Contents/Frameworks/*.framework."""
+    frameworks_dir = app_binary.parent.parent / "Frameworks"
+    if not frameworks_dir.is_dir():
+        return [app_binary] if app_binary.is_file() else []
+    candidates: list[Path] = []
+    for fw_dir in sorted(p for p in frameworks_dir.glob("*.framework") if p.is_dir()):
+        for cand in fw_dir.rglob(fw_dir.stem):
+            if cand.is_file() and not cand.is_symlink():
+                candidates.append(cand)
+    if not candidates and app_binary.is_file():
+        candidates = [app_binary]
+    return candidates
 
 
 def log(msg: str) -> None:
@@ -1228,7 +1282,7 @@ def render_markdown(report: dict[str, Any]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Smoke test packaged Chromaphore macOS arm64 artifact")
     parser.add_argument("--artifact-dir", default="", help="Directory with downloaded artifact files")
-    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked Chromium.app")
+    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked browser .app")
     parser.add_argument("--output-dir", required=True, help="Directory for smoke report and screenshots")
     parser.add_argument("--run-id", default="", help="Source workflow run ID")
     parser.add_argument("--artifact-name", default="", help="Source artifact name")
@@ -1325,10 +1379,10 @@ def main() -> int:
                 log(f"ERROR: {report['fatal_error']}")
                 return 1
 
-        app_dir = unpack_dir / "Chromium.app"
+        app_dir, app_err = find_mac_app_bundle(unpack_dir)
         chromedriver_bin = unpack_dir / "chromedriver"
-        if not app_dir.is_dir():
-            report["fatal_error"] = f"Missing Chromium.app in {unpack_dir}"
+        if app_err or app_dir is None:
+            report["fatal_error"] = app_err or f"Missing browser .app in {unpack_dir}"
             log(f"ERROR: {report['fatal_error']}")
             return 1
 
@@ -1339,7 +1393,7 @@ def main() -> int:
         x_rc, x_out = run_cmd(["xattr", "-cr", *xattr_targets], timeout=60.0)
         pkg["xattr"] = {"returncode": x_rc, "output": x_out}
 
-        # codesign --verify --deep --strict on Chromium.app
+        # codesign --verify --deep --strict on the browser .app
         cs_rc, cs_out = run_cmd(
             ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_dir)],
             timeout=120.0,
@@ -1359,28 +1413,18 @@ def main() -> int:
             }
 
         # Info.plist metadata
-        plist_path = app_dir / "Contents" / "Info.plist"
-        executable_name = "Chromium"
-        try:
-            with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-            version = plist_data.get("CFBundleShortVersionString")
-            bundle_id = plist_data.get("CFBundleIdentifier")
-            executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
-            pkg["plist"] = {
-                "passed": bool(version and bundle_id),
-                "version": version,
-                "bundle_id": bundle_id,
-                "executable": executable_name,
-            }
-            log(f"App Info.plist: CFBundleIdentifier={bundle_id}, CFBundleShortVersionString={version}")
-        except Exception as exc:
-            pkg["plist"] = {"passed": False, "error": str(exc)}
-            log(f"WARNING: failed to read Info.plist: {exc}")
+        app_binary, plist_info, bin_err = read_mac_app_info(app_dir)
+        pkg["plist"] = plist_info
+        if plist_info.get("passed"):
+            log(
+                f"App Info.plist: CFBundleIdentifier={plist_info.get('bundle_id')}, "
+                f"CFBundleShortVersionString={plist_info.get('version')}"
+            )
+        elif plist_info.get("error"):
+            log(f"WARNING: failed to read Info.plist: {plist_info['error']}")
 
-        app_binary = app_dir / "Contents" / "MacOS" / executable_name
-        if not app_binary.is_file():
-            report["fatal_error"] = f"App binary not found at {app_binary}"
+        if bin_err or app_binary is None:
+            report["fatal_error"] = bin_err or f"App binary not found in {app_dir}"
             log(f"ERROR: {report['fatal_error']}")
             return 1
 

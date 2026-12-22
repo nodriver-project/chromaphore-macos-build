@@ -51,9 +51,12 @@ from smoke import (  # noqa: E402
     capture_cdp_screenshot,
     classify_cdp_probe_error,
     collect_new_crash_reports,
+    find_mac_app_bundle,
+    find_mac_framework_binaries,
     log,
     navigate_and_wait,
     pick_free_port,
+    read_mac_app_info,
     run_cmd,
     snapshot_diagnostic_reports,
     tail_file,
@@ -2850,12 +2853,7 @@ def _candidate_browser_binaries(app_binary: Path | None) -> list[Path]:
     if app_binary is None:
         return []
     if sys.platform == "darwin":
-        frameworks_dir = app_binary.parent.parent / "Frameworks"
-        candidates = list(frameworks_dir.rglob("Chromium Framework")) if frameworks_dir.is_dir() else []
-        candidates = [p for p in candidates if p.is_file() and not p.is_symlink()]
-        if not candidates:
-            candidates = [app_binary]
-        return candidates
+        return find_mac_framework_binaries(app_binary)
     if sys.platform == "win32":
         chrome_dll = app_binary.parent / "chrome.dll"
         return [p for p in (chrome_dll, app_binary) if p.is_file()]
@@ -3929,26 +3927,21 @@ def unpack_artifact(artifact_dir: Path, work_dir: Path) -> tuple[Path | None, di
         if rc != 0:
             return None, pkg, f"Failed to unpack {archive.name}: {out}"
 
-        app_dir = unpack_dir / "Chromium.app"
-        if not app_dir.is_dir():
-            return None, pkg, f"Missing Chromium.app after unpacking {archive.name}"
+        app_dir, app_err = find_mac_app_bundle(unpack_dir)
+        if app_err or app_dir is None:
+            return None, pkg, f"{app_err} after unpacking {archive.name}"
 
         run_cmd(["xattr", "-cr", str(app_dir)], timeout=60.0)
 
-        executable_name = "Chromium"
-        plist_path = app_dir / "Contents" / "Info.plist"
-        try:
-            with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-            pkg["version"] = plist_data.get("CFBundleShortVersionString")
-            pkg["bundle_id"] = plist_data.get("CFBundleIdentifier")
-            executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
-        except Exception as exc:
-            pkg["plist_error"] = str(exc)
-
-        app_binary = app_dir / "Contents" / "MacOS" / executable_name
-        if not app_binary.is_file():
-            return None, pkg, f"App binary not found at {app_binary}"
+        app_binary, plist_info, bin_err = read_mac_app_info(app_dir)
+        if plist_info.get("version"):
+            pkg["version"] = plist_info["version"]
+        if plist_info.get("bundle_id"):
+            pkg["bundle_id"] = plist_info["bundle_id"]
+        if plist_info.get("error"):
+            pkg["plist_error"] = plist_info["error"]
+        if bin_err or app_binary is None:
+            return None, pkg, bin_err or f"App binary not found in {app_dir}"
         return app_binary, pkg, None
 
     # Windows / Linux: accept an already-unpacked directory or unpack a .zip / .tar.xz archive.
@@ -3994,23 +3987,19 @@ def locate_unpacked_app(unpacked_dir: Path) -> tuple[Path | None, dict[str, Any]
     if not unpacked_dir.is_dir():
         return None, pkg, f"Unpacked directory does not exist: {unpacked_dir}"
     if sys.platform == "darwin":
-        app_dir = unpacked_dir / "Chromium.app"
-        if not app_dir.is_dir():
-            return None, pkg, f"Missing Chromium.app in {unpacked_dir}"
+        app_dir, app_err = find_mac_app_bundle(unpacked_dir)
+        if app_err or app_dir is None:
+            return None, pkg, app_err
         run_cmd(["xattr", "-cr", str(app_dir)], timeout=60.0)
-        executable_name = "Chromium"
-        plist_path = app_dir / "Contents" / "Info.plist"
-        try:
-            with open(plist_path, "rb") as f:
-                plist_data = plistlib.load(f)
-            pkg["version"] = plist_data.get("CFBundleShortVersionString")
-            pkg["bundle_id"] = plist_data.get("CFBundleIdentifier")
-            executable_name = plist_data.get("CFBundleExecutable") or "Chromium"
-        except Exception as exc:
-            pkg["plist_error"] = str(exc)
-        app_binary = app_dir / "Contents" / "MacOS" / executable_name
-        if not app_binary.is_file():
-            return None, pkg, f"App binary not found at {app_binary}"
+        app_binary, plist_info, bin_err = read_mac_app_info(app_dir)
+        if plist_info.get("version"):
+            pkg["version"] = plist_info["version"]
+        if plist_info.get("bundle_id"):
+            pkg["bundle_id"] = plist_info["bundle_id"]
+        if plist_info.get("error"):
+            pkg["plist_error"] = plist_info["error"]
+        if bin_err or app_binary is None:
+            return None, pkg, bin_err or f"App binary not found in {app_dir}"
         return app_binary, pkg, None
 
     existing = _find_binary_in_dir(unpacked_dir)
@@ -4023,7 +4012,7 @@ def locate_unpacked_app(unpacked_dir: Path) -> tuple[Path | None, dict[str, Any]
 def main() -> int:
     parser = argparse.ArgumentParser(description="Feature probe for Chromaphore builds")
     parser.add_argument("--artifact-dir", default="", help="Directory with downloaded or unpacked artifact files")
-    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked Chromium.app")
+    parser.add_argument("--unpacked-dir", default="", help="Directory with already-unpacked browser .app")
     parser.add_argument("--binary", default="", help="Direct path to browser executable (optional on Windows/Linux)")
     parser.add_argument("--output-dir", required=True, help="Directory for feature report, screenshots, and video")
     parser.add_argument("--run-id", default="", help="Source workflow run ID")

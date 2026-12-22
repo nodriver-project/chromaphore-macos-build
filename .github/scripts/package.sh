@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Package job: unpacks finished out/Default, ad-hoc signs Chromium.app and
-# chromedriver, verifies signatures, and packs a .tar.xz (or .tar.xz.enc for all).
+# Package job: unpacks finished out/Default, ad-hoc signs the browser .app bundle
+# and chromedriver, verifies signatures, and packs a .tar.xz (or .tar.xz.enc for all).
 
 set -euo pipefail
 
@@ -25,9 +25,9 @@ log "Unpacking finished out/Default"
 mkdir -p "$SRC_DIR/out"
 unpack_dir "$ARTIFACT_OUT_IN_DIR" "chromaphore-out" "$SRC_DIR/out"
 
-APP="$OUT_DIR/Chromium.app"
+APP="$(find_mac_app "$OUT_DIR")"
+APP_NAME="$(basename "$APP")"
 CHROMEDRIVER="$OUT_DIR/chromedriver"
-[ -d "$APP" ] || die "Missing $APP"
 [ -f "$CHROMEDRIVER" ] || die "Missing $CHROMEDRIVER"
 
 log "Fetching entitlements plists from ungoogled-chromium-macos ($UC_MACOS_TAG)"
@@ -35,7 +35,7 @@ git clone --quiet --depth 1 --branch "$UC_MACOS_TAG" \
   https://github.com/ungoogled-software/ungoogled-chromium-macos.git "$UC_MACOS_DIR"
 ENTITLEMENTS="$UC_MACOS_DIR/entitlements"
 
-log "Ad-hoc signing Chromium.app and chromedriver"
+log "Ad-hoc signing $APP_NAME and chromedriver"
 if [ "$SERIES" = "all" ]; then
   xattr -cr "$APP" "$CHROMEDRIVER" >> "$PKG_LOG" 2>&1 || true
 else
@@ -53,13 +53,13 @@ if [ "$SERIES" = "all" ]; then
   log "Creating encrypted .tar.xz.enc package"
   OPENSSL_BIN="$(select_openssl)"
   ENC_NAME="${ARCHIVE_NAME}.enc"
-  tar -C "$OUT_DIR" -cJf - Chromium.app chromedriver 2>>"$PKG_LOG" \
+  tar -C "$OUT_DIR" -cJf - "$APP_NAME" chromedriver 2>>"$PKG_LOG" \
     | "$OPENSSL_BIN" enc -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -salt \
         -pass "file:$KEY_FILE" -out "$PACKAGE_OUT_DIR/$ENC_NAME"
   (cd "$PACKAGE_OUT_DIR" && shasum -a 256 "$ENC_NAME" > SHA256SUMS.txt)
 else
   log "Creating .tar.xz package"
-  tar -C "$OUT_DIR" -cJf "$PACKAGE_OUT_DIR/$ARCHIVE_NAME" Chromium.app chromedriver
+  tar -C "$OUT_DIR" -cJf "$PACKAGE_OUT_DIR/$ARCHIVE_NAME" "$APP_NAME" chromedriver
   (cd "$PACKAGE_OUT_DIR" && shasum -a 256 "$ARCHIVE_NAME" > SHA256SUMS.txt)
 fi
 

@@ -529,7 +529,7 @@ jobs:
             exit 1
           fi
 
-      - name: Ad-hoc sign and pack Chromium.app + chromedriver
+      - name: Ad-hoc sign and pack browser .app + chromedriver
         shell: bash
         env:
           SERIES: ${{ inputs.series }}

@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   smoke:
-    name: Launch and smoke-test packaged Chromium.app
+    name: Launch and smoke-test packaged browser .app
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -55,7 +55,8 @@ jobs:
           tarball="$(ls *.tar.xz)"
           mkdir work
           tar -xJf "$tarball" -C work
-          app="$(find work -maxdepth 3 -name 'Chromium.app' -type d | head -1)"
+          source "$GITHUB_WORKSPACE/.github/scripts/common.sh"
+          app="$(find_mac_app work)"
           drv="$(find work -maxdepth 3 -name chromedriver -type f | head -1)"
           git clone --quiet --depth 1 --branch 158.0.8127.88-1.1 \
             https://github.com/ungoogled-software/ungoogled-chromium-macos.git "$RUNNER_TEMP/ucm"

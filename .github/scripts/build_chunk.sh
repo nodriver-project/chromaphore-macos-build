@@ -34,6 +34,7 @@ unpack_dir "$ARTIFACT_OUT_IN_DIR" "chromaphore-out" "$SRC_DIR/out"
 df -h /
 
 apply_fixups
+remove_unbranded_bundles "$SRC_DIR/out/Default" "$SRC_DIR"
 link_system_tools
 setup_toolchain_env
 

@@ -264,11 +264,133 @@ hash_file_sha256() {
 
 extract_patch_files() {
   local patch_file="$1" err_sink="${2:-}"
+  local awk_prog='
+    /^diff --git a\/.* b\// {
+      p = $0
+      sub(/^diff --git a\/.* b\//, "", p)
+      if (p != "" && !seen[p]++) print p
+      next
+    }
+    /^\+\+\+ b\// {
+      p = substr($0, 7)
+      sub(/\t.*/, "", p)
+      if (p != "" && !seen[p]++) print p
+    }
+  '
   if [ -n "$err_sink" ]; then
-    sed -n 's#^+++ b/##p' "$patch_file" 2>>"$err_sink" | cut -f1 | sed '/^$/d'
+    awk "$awk_prog" "$patch_file" 2>>"$err_sink"
   else
-    sed -n 's#^+++ b/##p' "$patch_file" | cut -f1 | sed '/^$/d'
+    awk "$awk_prog" "$patch_file"
   fi
+}
+
+patch_has_binary() {
+  grep -q '^GIT binary patch' "$1"
+}
+
+fixup_is_applied() {
+  local patch_file="$1"
+  if patch_has_binary "$patch_file"; then
+    (cd "$SRC_DIR" && git apply --reverse --check -p1 "$patch_file" </dev/null >/dev/null 2>&1)
+  else
+    patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$patch_file" </dev/null >/dev/null 2>&1
+  fi
+}
+
+fixup_apply_checked() {
+  local patch_file="$1" label="$2" sink="$3"
+  if patch_has_binary "$patch_file"; then
+    if [ -n "$sink" ]; then
+      if ! (cd "$SRC_DIR" && git apply --check -p1 "$patch_file" </dev/null >>"$sink" 2>&1); then
+        die "$label failed dry-run"
+      fi
+      if ! (cd "$SRC_DIR" && git apply -p1 "$patch_file" </dev/null >>"$sink" 2>&1); then
+        die "$label failed to apply"
+      fi
+    else
+      if ! (cd "$SRC_DIR" && git apply --check -p1 "$patch_file" </dev/null); then
+        die "$label failed dry-run"
+      fi
+      if ! (cd "$SRC_DIR" && git apply -p1 "$patch_file" </dev/null); then
+        die "$label failed to apply"
+      fi
+    fi
+  else
+    if [ -n "$sink" ]; then
+      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$patch_file" </dev/null >>"$sink" 2>&1; then
+        die "$label failed dry-run"
+      fi
+      if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$patch_file" </dev/null >>"$sink" 2>&1; then
+        die "$label failed to apply"
+      fi
+    else
+      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$patch_file" </dev/null; then
+        die "$label failed dry-run"
+      fi
+      if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$patch_file" </dev/null; then
+        die "$label failed to apply"
+      fi
+    fi
+  fi
+}
+
+# A resumed out folder can hold bundles built under Chromium's own name, from before the branding patch.
+# Ninja leaves them, and packaging would find two browsers: remove them once the source has another name.
+remove_unbranded_bundles() {
+  local out_dir="$1" src_dir="$2" name d
+  name="$(sed -n 's/^PRODUCT_FULLNAME=//p' "$src_dir/chrome/app/theme/chromium/BRANDING" | tr -d '\r')"
+  [ -n "$name" ] || die "No PRODUCT_FULLNAME in BRANDING"
+  [ "$name" != "Chromium" ] || return 0
+  for d in "$out_dir/Chromium.app" "$out_dir/Chromium Helper"*.app "$out_dir/Chromium Framework.framework"; do
+    if [ -d "$d" ]; then
+      rm -rf "$d"
+      log "Removed a bundle with the old name: ${d##*/}"
+    fi
+  done
+}
+
+# Finds the single browser .app bundle directly inside <dir> (Chromaphore.app or Chromium.app).
+# Chromium also builds every helper as a bundle of its own beside it ("<name> Helper.app",
+# "<name> Helper (GPU).app" and so on): those are skipped.
+# Refuses with a clear error if there is none or more than one.
+find_mac_app() {
+  local dir="$1"
+  [ -d "$dir" ] || die "Directory not found while looking for browser .app: $dir"
+  local apps=() d
+  shopt -s nullglob
+  for d in "$dir"/*.app; do
+    case "$d" in *" Helper.app" | *" Helper ("*").app") continue ;; esac
+    [ -d "$d" ] && apps+=("$d")
+  done
+  shopt -u nullglob
+  if [ "${#apps[@]}" -eq 0 ]; then
+    die "No browser .app bundle found in $dir"
+  fi
+  if [ "${#apps[@]}" -gt 1 ]; then
+    die "Expected exactly one browser .app bundle in $dir, found ${#apps[@]}: ${apps[*]##*/}"
+  fi
+  printf '%s\n' "${apps[0]}"
+}
+
+# Finds the single browser .framework bundle inside <app>/Contents/Frameworks.
+# Refuses with a clear error if there is none or more than one.
+find_mac_framework() {
+  local app="$1"
+  local fw_dir="$app/Contents/Frameworks"
+  [ -d "$fw_dir" ] || die "Frameworks directory not found in $app"
+  local fws=() d
+  shopt -s nullglob
+  for d in "$fw_dir"/*.framework; do
+    [ -d "$d" ] && fws+=("$d")
+  done
+  shopt -u nullglob
+  if [ "${#fws[@]}" -eq 0 ]; then
+    die "No .framework bundle found in $fw_dir"
+  fi
+  if [ "${#fws[@]}" -gt 1 ]; then
+    die "Expected exactly one .framework bundle in $fw_dir, found ${#fws[@]}: ${fws[*]##*/}"
+  fi
+  printf '%s\n' "${fws[0]}"
 }
 
 # apply_fixups [--record-source]: source fixes on top of the patch series, safe to repeat.
@@ -465,25 +587,15 @@ apply_fixups() {
         continue
       fi
     else
-      if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$p" </dev/null >/dev/null 2>&1; then
+      if fixup_is_applied "$p"; then
         [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
         continue
       fi
     fi
 
-    # With series=all the source holds private changes, and patch reports where hunks landed in them:
-    # its output goes to the encrypted log, never the public one.
-    if [ -n "$sink" ]; then
-      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1; then
-        die "Mac-port patch failed dry-run: $(basename "$p")"
-      fi
-      patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null >>"$sink" 2>&1
-    else
-      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null; then
-        die "Mac-port patch failed dry-run: $(basename "$p")"
-      fi
-      patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$p" </dev/null
-    fi
+    # With series=all the source holds private changes, and patch/git apply reports where hunks
+    # landed in them: its output goes to the encrypted log, never the public one.
+    fixup_apply_checked "$p" "Mac-port patch $(basename "$p")" "$sink"
     [ -e "$stamp" ] || : > "$stamp"
     cp "$files_tmp" "$stamp.files"
     while IFS= read -r f; do
@@ -512,19 +624,14 @@ apply_fixups() {
           continue
         fi
       else
-        if patch -p1 -R -f -s --dry-run -d "$SRC_DIR" -i "$plain" </dev/null >/dev/null 2>&1; then
+        if fixup_is_applied "$plain"; then
           [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
           rm -f "$plain"
           continue
         fi
       fi
 
-      if ! patch -p1 -f --dry-run --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
-        die "Private fixup ${pos}/${priv_total} failed dry-run"
-      fi
-      if ! patch -p1 -f -s --no-backup-if-mismatch -d "$SRC_DIR" -i "$plain" </dev/null >>"$sink" 2>&1; then
-        die "Private fixup ${pos}/${priv_total} failed to apply"
-      fi
+      fixup_apply_checked "$plain" "Private fixup ${pos}/${priv_total}" "$sink"
       [ -e "$stamp" ] || : > "$stamp"
       cp "$files_tmp" "$stamp.files"
       while IFS= read -r f; do

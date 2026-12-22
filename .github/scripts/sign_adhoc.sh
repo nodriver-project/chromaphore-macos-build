@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Ad-hoc signs Chromium.app (inside out) and chromedriver.
-#   sign_adhoc.sh <Chromium.app> <chromedriver> <entitlements dir>
+# Ad-hoc signs the browser .app bundle (inside out) and chromedriver.
+#   sign_adhoc.sh <browser.app> <chromedriver> <entitlements dir>
 #
 # No hardened runtime and no library validation. Both make macOS refuse to load a library unless it and
 # the process are signed by the same Apple developer team, and an ad-hoc signature has no team: the first
@@ -15,7 +15,10 @@ APP="$1"
 CHROMEDRIVER="$2"
 ENTITLEMENTS="$3"
 
-FRAMEWORK="$APP/Contents/Frameworks/Chromium Framework.framework"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/common.sh"
+
+FRAMEWORK="$(find_mac_framework "$APP")"
 HELPERS="$FRAMEWORK/Helpers"
 LIBRARIES="$FRAMEWORK/Libraries"
 OPTIONS="restrict,kill"
