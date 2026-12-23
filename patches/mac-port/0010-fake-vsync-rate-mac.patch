@@ -1,19 +1,16 @@
 diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
-index 712dd44..e4ff672 100644
+index 712dd44..73c74dd 100644
 --- a/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
 +++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac.cc
-@@ -17,8 +17,10 @@
- #include "base/power_monitor/power_monitor.h"
- #include "base/rand_util.h"
+@@ -19,6 +19,7 @@
  #include "base/strings/strcat.h"
-+#include "base/task/sequenced_task_runner.h"
  #include "base/trace_event/trace_event.h"
  #include "components/viz/common/features.h"
 +#include "ui/gl/gl_switches.h"
  
  namespace viz {
  namespace {
-@@ -76,7 +78,8 @@ ExternalBeginFrameSourceMac::ExternalBeginFrameSourceMac(
+@@ -76,7 +77,8 @@ ExternalBeginFrameSourceMac::ExternalBeginFrameSourceMac(
      OutputSurface* output_surface)
      : ExternalBeginFrameSource(this, restart_id),
        create_time_(base::TimeTicks::Now()),
@@ -23,84 +20,15 @@ index 712dd44..e4ff672 100644
    VLOG(kOutputLevel) << "ExternalBeginFrameSourceMac(" << this << ")"
                       << "::ExternalBeginFrameSourceMac() ID:" << display_id;
  
-@@ -159,6 +162,9 @@ void ExternalBeginFrameSourceMac::SetVSyncDisplayID(int64_t display_id,
-   // Remove the old DisplayLinkMac.
-   display_link_mac_.reset();
+@@ -84,6 +86,7 @@ ExternalBeginFrameSourceMac::ExternalBeginFrameSourceMac(
+   min_refresh_interval_ = (refresh_rate > 0)
+                               ? base::Hertz(refresh_rate)
+                               : BeginFrameArgs::DefaultInterval();
++  reported_refresh_interval_ = min_refresh_interval_;
  
-+  if (display_id_ != display_id) {
-+    fake_vsync_needs_timer_ = false;
-+  }
-   display_id_ = display_id;
- 
-   // Get DisplayLinkMac with the new CGDirectDisplayID.
-@@ -169,6 +175,15 @@ void ExternalBeginFrameSourceMac::SetVSyncDisplayID(int64_t display_id,
-     display_link_mac_.reset();
-   }
- 
-+  // A display whose rate is no multiple of the fake one cannot pace it.
-+  refreshes_to_drop_ = 0;
-+  if (fake_vsync_interval_ && display_link_mac_ &&
-+      (fake_vsync_needs_timer_ ||
-+       !ui::RefreshesPerFrame(display_link_mac_->GetRefreshInterval(),
-+                              *fake_vsync_interval_))) {
-+    display_link_mac_.reset();
-+  }
-+
-   base::TimeDelta last_min_interval = min_refresh_interval_;
-   preferred_interval_ = min_refresh_interval_ = max_refresh_interval_ =
-       GetMinimumFrameInterval();
-@@ -312,6 +327,39 @@ void ExternalBeginFrameSourceMac::OnNeedsBeginFrames(bool needs_begin_frames) {
-   }
- }
- 
-+bool ExternalBeginFrameSourceMac::FitToFakeVSync(ui::VSyncParamsMac& params) {
-+  const base::TimeDelta refresh_interval =
-+      params.callback_times_valid  ? params.callback_interval
-+      : params.display_times_valid ? params.display_interval
-+                                   : base::TimeDelta();
-+  // A callback without times says nothing about the rate.
-+  const int refreshes =
-+      refresh_interval.is_positive()
-+          ? ui::RefreshesPerFrame(refresh_interval, *fake_vsync_interval_)
-+          : 1;
-+  if (refreshes == 0) {
-+    // The display's mode changed. Not from here, which is inside a callback of
-+    // the display link to be destroyed.
-+    if (!fake_vsync_needs_timer_) {
-+      fake_vsync_needs_timer_ = true;
-+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-+          FROM_HERE,
-+          base::BindOnce(&ExternalBeginFrameSourceMac::SetVSyncDisplayID,
-+                         weak_ptr_factory_.GetWeakPtr(), display_id_,
-+                         /*force_update=*/true));
-+    }
-+    return false;
-+  }
-+  if (refreshes_to_drop_ > 0) {
-+    refreshes_to_drop_--;
-+    return false;
-+  }
-+  refreshes_to_drop_ = refreshes - 1;
-+  params.callback_interval *= refreshes;
-+  params.display_interval *= refreshes;
-+  return true;
-+}
-+
- // Called on the Viz thread.
- void ExternalBeginFrameSourceMac::OnDisplayLinkCallback(
-     ui::VSyncParamsMac params) {
-@@ -327,6 +375,10 @@ void ExternalBeginFrameSourceMac::OnDisplayLinkCallback(
-   }
-   vsync_callback_keep_alive_counter_ = 0;
- 
-+  if (fake_vsync_interval_ && !FitToFakeVSync(params)) {
-+    return;
-+  }
-+
-   if (vsyncs_to_skip_ > 0) {
-     TRACE_EVENT_INSTANT(
-         "viz",
-@@ -463,7 +515,11 @@ void ExternalBeginFrameSourceMac::OnTimerTick() {
+   // TODO(crbug.com/345275139): Remove this suspend observer once
+   // RecordFirstFrameHistograms() is no longer required.
+@@ -463,7 +466,11 @@ void ExternalBeginFrameSourceMac::OnTimerTick() {
  
    if (last_interval_ != interval) {
      DCHECK(update_vsync_params_callback_);
@@ -113,31 +41,51 @@ index 712dd44..e4ff672 100644
    }
  
    last_frame_time_ = frame_time;
-@@ -521,6 +577,10 @@ scoped_refptr<ui::DisplayLinkMac> ExternalBeginFrameSourceMac::GetForDisplay(
+@@ -514,10 +521,11 @@ void ExternalBeginFrameSourceMac::SetPreferredInterval(
+ 
+ scoped_refptr<ui::DisplayLinkMac> ExternalBeginFrameSourceMac::GetForDisplay(
+     int64_t display_id) {
+-  // Directly delegates to ui::DisplayLinkMac::GetForDisplay. Overridden by
++  // Directly delegates to ui::DisplayLinkMac. Overridden by
+   // ExternalBeginFrameSourceMacWrapper in unit tests to inject a mock
+   // DisplayLink.
+-  return ui::DisplayLinkMac::GetForDisplay(display_id);
++  return ui::DisplayLinkMac::GetForDisplayAtInterval(display_id,
++                                                     fake_vsync_interval_);
  }
  
  base::TimeDelta ExternalBeginFrameSourceMac::GetMinimumFrameInterval() {
-+  if (fake_vsync_interval_) {
-+    return *fake_vsync_interval_;
-+  }
-+
-   base::TimeDelta min_interval;
- 
-   if (display_link_mac_) {
-@@ -646,8 +706,9 @@ void ExternalBeginFrameSourceMac::OnSuspend() {
+@@ -534,6 +542,8 @@ base::TimeDelta ExternalBeginFrameSourceMac::GetMinimumFrameInterval() {
+     } else {
+       min_interval = display_link_mac_->GetRefreshInterval();
+     }
++  } else if (fake_vsync_interval_) {
++    min_interval = *fake_vsync_interval_;
+   } else {
+     // fall back to a timer-based interval.
+     if (base::FeatureList::IsEnabled(
+@@ -645,6 +655,19 @@ void ExternalBeginFrameSourceMac::OnSuspend() {
+ }
  
  void ExternalBeginFrameSourceMac::UpdateRefreshRate(float refresh_rate) {
++  if (fake_vsync_interval_) {
++    // The browser reports a new rate when the display's mode changes, which
++    // leaves the display id as it was. Decide again whether the display can
++    // pace the fake rate, here and in the presenter. The browser also repeats
++    // an unchanged rate, as on every resize: it compares with the fake one.
++    if (refresh_rate > 0 &&
++        !AlmostEqual(base::Hertz(refresh_rate), reported_refresh_interval_)) {
++      reported_refresh_interval_ = base::Hertz(refresh_rate);
++      SetVSyncDisplayID(display_id_, /*force_update=*/true);
++    }
++    return;
++  }
++
    // Only for the timer. Just exit for DisplayLink as it updates the refresh
--  // rate in OnDisplayLinkCallback().
--  if (display_link_mac_ || !time_source_ || refresh_rate <= 0 ||
-+  // rate in OnDisplayLinkCallback(). A fake rate stays what it is.
-+  if (fake_vsync_interval_ || display_link_mac_ || !time_source_ ||
-+      refresh_rate <= 0 ||
-       !base::FeatureList::IsEnabled(features::kUseDisplayRefreshRateForTimer)) {
-     return;
-   }
+   // rate in OnDisplayLinkCallback().
+   if (display_link_mac_ || !time_source_ || refresh_rate <= 0 ||
 diff --git a/components/viz/service/frame_sinks/external_begin_frame_source_mac.h b/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
-index e1b868e..76685a1 100644
+index e1b868e..cdbf978 100644
 --- a/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
 +++ b/components/viz/service/frame_sinks/external_begin_frame_source_mac.h
 @@ -6,6 +6,7 @@
@@ -148,53 +96,22 @@ index e1b868e..76685a1 100644
  #include <vector>
  
  #include "base/memory/raw_ptr.h"
-@@ -82,6 +83,12 @@ class VIZ_COMMON_EXPORT ExternalBeginFrameSourceMac
- 
-   void CreateDelayBasedTimeSourceIfNeeded();
- 
-+  // For --fake-vsync-rate: turns a callback of the display's own rate into one
-+  // of the fake rate. Returns false for a callback to ignore: one of the
-+  // refreshes between two frames, or any once the display's rate no longer
-+  // fits, which also switches this source to the timer.
-+  bool FitToFakeVSync(ui::VSyncParamsMac& params);
-+
-   void StartBeginFrame(bool display_link_keep_alive_only);
-   void StopBeginFrame(bool force_stop);
- 
-@@ -146,6 +153,14 @@ class VIZ_COMMON_EXPORT ExternalBeginFrameSourceMac
+@@ -146,6 +147,13 @@ class VIZ_COMMON_EXPORT ExternalBeginFrameSourceMac
  
    base::TimeDelta max_refresh_interval_ = BeginFrameArgs::DefaultInterval();
  
-+  // The interval --fake-vsync-rate asks for. The display link paces it while
-+  // the display's rate is a whole multiple of it, else the timer does.
++  // The interval --fake-vsync-rate asks for. The timer paces it unless the
++  // display has that rate itself (see GetForDisplay()).
 +  const std::optional<base::TimeDelta> fake_vsync_interval_;
-+  int refreshes_to_drop_ = 0;
-+  // The display's link turned out not to fit the fake rate, whatever interval
-+  // it states. Stays set until the display changes.
-+  bool fake_vsync_needs_timer_ = false;
++  // The display's interval as the browser last reported it. Only used with a
++  // fake rate, to notice that the display's mode changed.
++  base::TimeDelta reported_refresh_interval_;
 +
    base::WeakPtrFactory<ExternalBeginFrameSourceMac> weak_ptr_factory_{this};
  };
  
-diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.h b/gpu/ipc/service/image_transport_surface_overlay_mac.h
-index 6ea6c11..d93b79f 100644
---- a/gpu/ipc/service/image_transport_surface_overlay_mac.h
-+++ b/gpu/ipc/service/image_transport_surface_overlay_mac.h
-@@ -91,6 +91,12 @@ class ImageTransportSurfaceOverlayMacEGL : public gl::Presenter {
-   // committed.
-   base::TimeTicks GetDisplaytime(base::TimeTicks latch_time);
- 
-+  // For a --fake-vsync-rate that a display with `refresh_interval` cannot pace:
-+  // lets go of its display link, which would hold every frame for that
-+  // display's next refresh, and counts display times on a grid of the fake rate
-+  // instead. Does nothing for a rate it can pace.
-+  void DropDisplayLinkIfFakeVSync(base::TimeDelta refresh_interval);
-+
-   // CGDirectDisplayID of the current monitor used for Creating CVDisplayLink.
-   int64_t display_id_ = display::kInvalidDisplayId;
-   scoped_refptr<ui::DisplayLinkMac> display_link_mac_;
 diff --git a/gpu/ipc/service/image_transport_surface_overlay_mac.mm b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
-index c02ab8e..a641c37 100644
+index c02ab8e..00c11c1 100644
 --- a/gpu/ipc/service/image_transport_surface_overlay_mac.mm
 +++ b/gpu/ipc/service/image_transport_surface_overlay_mac.mm
 @@ -8,6 +8,7 @@
@@ -213,77 +130,76 @@ index c02ab8e..a641c37 100644
  
  #if BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_IOS_TVOS)
  #include "gpu/ipc/common/ios/be_layer_hierarchy_transport.h"
-@@ -303,10 +305,28 @@ void ImageTransportSurfaceOverlayMacEGL::SetVSyncDisplayID(int64_t display_id,
+@@ -302,7 +304,17 @@ void ImageTransportSurfaceOverlayMacEGL::SetVSyncDisplayID(int64_t display_id,
+     OnVSyncPresentation(ui::VSyncParamsMac());
    }
  
-   display_link_mac_ = ui::DisplayLinkMac::GetForDisplay(display_id);
-+  DropDisplayLinkIfFakeVSync(display_link_mac_
-+                                 ? display_link_mac_->GetRefreshInterval()
-+                                 : base::TimeDelta());
+-  display_link_mac_ = ui::DisplayLinkMac::GetForDisplay(display_id);
++  const std::optional<base::TimeDelta> fake_interval =
++      switches::GetFakeVsyncIntervalFromCommandLine();
++  display_link_mac_ =
++      ui::DisplayLinkMac::GetForDisplayAtInterval(display_id, fake_interval);
++  if (fake_interval && !display_link_mac_) {
++    // Frames are then committed as they come, and GetDisplaytime() counts on a
++    // grid of the fake rate.
++    current_display_time_ = base::TimeTicks();
++    next_display_time_ = base::TimeTicks::Now();
++    frame_interval_ = *fake_interval;
++  }
  
    display_id_ = display_id;
  }
- 
-+void ImageTransportSurfaceOverlayMacEGL::DropDisplayLinkIfFakeVSync(
-+    base::TimeDelta refresh_interval) {
-+  const std::optional<base::TimeDelta> fake_interval =
-+      switches::GetFakeVsyncIntervalFromCommandLine();
-+  if (!fake_interval ||
-+      ui::RefreshesPerFrame(refresh_interval, *fake_interval)) {
-+    return;
-+  }
-+  vsync_callback_mac_ = nullptr;
-+  display_link_mac_ = nullptr;
-+  current_display_time_ = base::TimeTicks();
-+  next_display_time_ = base::TimeTicks::Now();
-+  frame_interval_ = *fake_interval;
-+}
-+
- base::TimeTicks ImageTransportSurfaceOverlayMacEGL::GetDisplaytime(
-     base::TimeTicks latch_time) {
-   // From the CVDisplayLink params dump:
-@@ -377,6 +397,11 @@ void ImageTransportSurfaceOverlayMacEGL::OnVSyncPresentation(
-   if (vsync_callback_mac_keep_alive_counter_ == 0) {
-     vsync_callback_mac_ = nullptr;
-   }
-+
-+  // The display's mode can change under the same display id.
-+  if (display_link_mac_ && params.display_times_valid) {
-+    DropDisplayLinkIfFakeVSync(params.display_interval);
-+  }
- }
- #endif
- }  // namespace gpu
 diff --git a/ui/display/mac/display_link_mac.h b/ui/display/mac/display_link_mac.h
-index 57be693..5eac54b 100644
+index 57be693..7f87cd6 100644
 --- a/ui/display/mac/display_link_mac.h
 +++ b/ui/display/mac/display_link_mac.h
-@@ -153,6 +153,25 @@ class DISPLAY_EXPORT DisplayLinkMac : public base::RefCounted<DisplayLinkMac> {
+@@ -5,6 +5,8 @@
+ #ifndef UI_DISPLAY_MAC_DISPLAY_LINK_MAC_H_
+ #define UI_DISPLAY_MAC_DISPLAY_LINK_MAC_H_
  
- DISPLAY_EXPORT bool SkipPostTaskForCallbacks();
++#include <optional>
++
+ #include "base/apple/scoped_typeref.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/ref_counted.h"
+@@ -105,6 +107,14 @@ class DISPLAY_EXPORT DisplayLinkMac : public base::RefCounted<DisplayLinkMac> {
+   // only be accessed on the thread on which it was retrieved.
+   static scoped_refptr<DisplayLinkMac> GetForDisplay(int64_t display_id);
  
-+// How many of a display's refreshes, `refresh_interval` apart, make up one
-+// frame of `frame_interval`: 2 for 60 Hz frames on a 120 Hz display. 0 if it is
-+// no whole number within 2%, as for 120 Hz frames on a 60 Hz display, which
-+// that display's link then cannot pace.
-+constexpr int RefreshesPerFrame(base::TimeDelta refresh_interval,
-+                                base::TimeDelta frame_interval) {
-+  if (!refresh_interval.is_positive() || !frame_interval.is_positive()) {
-+    return 0;
++  // The same, or nullptr if `wanted_interval` is set and is not the interval
++  // the display states (GetRefreshInterval()), within 2%. For
++  // --fake-vsync-rate: whoever gets nullptr paces frames without the display.
++  // The frame source and the presenter both ask here, so that they agree.
++  static scoped_refptr<DisplayLinkMac> GetForDisplayAtInterval(
++      int64_t display_id,
++      std::optional<base::TimeDelta> wanted_interval);
++
+   static bool SupportsDisplayLinkMacInBrowser();
+   static bool SupportsCADisplayLinkInGPU();
+ 
+diff --git a/ui/display/mac/display_link_mac.mm b/ui/display/mac/display_link_mac.mm
+index 9684df8..c96bd27 100644
+--- a/ui/display/mac/display_link_mac.mm
++++ b/ui/display/mac/display_link_mac.mm
+@@ -92,6 +92,18 @@ scoped_refptr<DisplayLinkMac> DisplayLinkMac::GetForDisplay(
+   return CVDisplayLinkMac::GetForDisplay(display_id);
+ }
+ 
++// static
++scoped_refptr<DisplayLinkMac> DisplayLinkMac::GetForDisplayAtInterval(
++    int64_t display_id,
++    std::optional<base::TimeDelta> wanted_interval) {
++  scoped_refptr<DisplayLinkMac> display_link = GetForDisplay(display_id);
++  if (!wanted_interval || !display_link) {
++    return display_link;
 +  }
-+  const double ratio = frame_interval / refresh_interval;
-+  if (ratio > 1000) {
-+    return 0;
-+  }
-+  const int refreshes = static_cast<int>(ratio + 0.5);
-+  return refreshes > 0 && ratio > refreshes * 0.98 && ratio < refreshes * 1.02
-+             ? refreshes
-+             : 0;
++  const double ratio = display_link->GetRefreshInterval() / *wanted_interval;
++  return ratio > 0.98 && ratio < 1.02 ? display_link : nullptr;
 +}
 +
- }  // namespace ui
- 
- #endif  // UI_DISPLAY_MAC_DISPLAY_LINK_MAC_H_
+ void DisplayLinkMac::RecordDisplayLinkCreation(bool success) {
+   UMA_HISTOGRAM_BOOLEAN("Viz.ExternalBeginFrameSourceMac.DisplayLink.Create2",
+                         success);
 diff --git a/ui/gl/gl_switches.cc b/ui/gl/gl_switches.cc
 index f1ef3b5..267c672 100644
 --- a/ui/gl/gl_switches.cc
