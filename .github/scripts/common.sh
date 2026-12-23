@@ -401,6 +401,7 @@ find_mac_framework() {
 #      (run 49147920172: the Markdown viewer's fonts were missing), so git apply adds each one.
 #   2. patches/mac-port/*.patch: macOS port fixes that are not yet folded into the series.
 #   3. private/mac-port/*.enc (SERIES=all only): encrypted macOS port fixes for private code.
+#   4. tools/brand_texts.py: brands user-facing texts and re-keys GRIT .xtb translations.
 # File times are kept stable across chunks (a stamp + file list per patch version live in
 # out/Default/.fixups), never moving backwards when multiple fixups touch the same file.
 apply_fixups() {
@@ -477,6 +478,18 @@ apply_fixups() {
     printf '%s\n' "$sha" >> "$active_short_shas"
     printf '%s\n' "$stamp" >> "$active_stamps"
   done
+
+  local brand_script="$REPO_ROOT/tools/brand_texts.py"
+  local brand_sha="" brand_stamp=""
+  if [ -f "$brand_script" ]; then
+    if ! full_sha="$(hash_file_sha256 "$brand_script" "$sink")"; then
+      die "Branding script failed to hash: tools/brand_texts.py"
+    fi
+    brand_sha="${full_sha:0:16}"
+    brand_stamp="brand_texts.py.$brand_sha"
+    printf '%s\n' "$brand_sha" >> "$active_short_shas"
+    printf '%s\n' "$brand_stamp" >> "$active_stamps"
+  fi
 
   local priv_plains=()
   local priv_shas=()
@@ -641,6 +654,27 @@ apply_fixups() {
       [ "$record_source" -eq 0 ] || printf '%s\n' "$full_sha" >> "$new_marker"
       log "Applied private fixup ${pos}/${priv_total}"
     done
+  fi
+
+  if [ -f "$brand_script" ]; then
+    local brand_changed="$fixup_tmp/brand_texts.files"
+    : > "$brand_changed"
+    stamp="$stamp_dir/$brand_stamp"
+    if [ -n "$sink" ]; then
+      python3 "$brand_script" "$SRC_DIR" --changed-files "$brand_changed" >>"$sink" 2>&1 \
+        || die "Branding texts script failed (details in encrypted log artifact)"
+    else
+      python3 "$brand_script" "$SRC_DIR" --changed-files "$brand_changed" \
+        || die "Branding texts script failed"
+    fi
+    if [ -s "$brand_changed" ]; then
+      [ -e "$stamp" ] || : > "$stamp"
+      cp "$brand_changed" "$stamp.files"
+      while IFS= read -r f; do
+        [ -n "$f" ] && printf '%s\t%s\n' "$stamp" "$f" >> "$pending_touches"
+      done < "$brand_changed"
+      log "Fixups: branded texts ($(wc -l < "$brand_changed" | tr -d ' ') file(s) changed)"
+    fi
   fi
 
   local ts_stamp ts_file
