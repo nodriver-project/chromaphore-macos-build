@@ -1,0 +1,49 @@
+name: Compile the app icon
+
+# Compiles branding/AppIcon.icon (Apple's Icon Composer format) into Assets.car, which only Xcode can do,
+# and renders previews. The branding patch then carries Assets.car, so a browser build needs no extra step.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  icon:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          mkdir -p out
+          xcrun actool branding/AppIcon.icon --compile out --app-icon AppIcon --include-all-app-icons \
+            --platform macosx --target-device mac --minimum-deployment-target 12.0 \
+            --output-partial-info-plist out/partial.plist --output-format human-readable-text --warnings --errors
+          ls -la out; cat out/partial.plist
+          xcrun assetutil --info out/Assets.car | grep -E '"(AssetType|Name|Appearance|PixelWidth)"' | sort | uniq -c
+      - name: Previews
+        run: |
+          set -uo pipefail
+          tool="$(xcode-select -p | sed 's#/Developer$##')/Applications/Icon Composer.app/Contents/Executables/ictool"
+          ls "$tool"
+          for r in Default Dark TintedLight ClearLight; do
+            "$tool" branding/AppIcon.icon --export-image --output-file "out/preview-$r.png" --platform macOS --rendition "$r" --width 512 --height 512 --scale 1 || echo "no preview $r"
+          done
+          # what Finder and the Dock show: a small app that carries the compiled icon
+          mkdir -p Demo.app/Contents/{MacOS,Resources}; cp out/Assets.car out/AppIcon.icns Demo.app/Contents/Resources/
+          printf '#!/bin/sh\nsleep 60\n' > Demo.app/Contents/MacOS/Demo; chmod +x Demo.app/Contents/MacOS/Demo
+          plutil -create xml1 Demo.app/Contents/Info.plist
+          for kv in CFBundleExecutable=Demo CFBundleIdentifier=demo.icon CFBundlePackageType=APPL CFBundleName=Demo CFBundleIconName=AppIcon CFBundleIconFile=AppIcon; do plutil -insert "${kv%%=*}" -string "${kv#*=}" Demo.app/Contents/Info.plist; done
+          swift - <<'SWIFT'
+          import AppKit
+          let i = NSWorkspace.shared.icon(forFile: FileManager.default.currentDirectoryPath + "/Demo.app")
+          for n in [64, 256, 512] { let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: n, pixelsHigh: n, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!; NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: r); i.draw(in: NSRect(x: 0, y: 0, width: n, height: n)); try! r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "out/system-\(n).png")) }
+          SWIFT
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: icon
+          path: out
