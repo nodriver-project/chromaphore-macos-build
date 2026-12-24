@@ -1,0 +1,319 @@
+diff --git a/content/browser/font_access/font_enumeration_data_source_mac.mm b/content/browser/font_access/font_enumeration_data_source_mac.mm
+index 2d69d56..9171298 100644
+--- a/content/browser/font_access/font_enumeration_data_source_mac.mm
++++ b/content/browser/font_access/font_enumeration_data_source_mac.mm
+@@ -14,7 +14,9 @@
+ #include "base/apple/scoped_cftyperef.h"
+ #include "base/notreached.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "components/browser/switch_resolver.h"
+ #include "third_party/blink/public/common/font_access/font_enumeration_table.pb.h"
++#include "ui/gfx/mac/installed_fonts.h"
+ 
+ namespace content {
+ 
+@@ -79,9 +81,12 @@ blink::FontEnumerationTable FontEnumerationDataSourceMac::GetFonts(
+       base::apple::CFToNSPtrCast(kCTFontCollectionRemoveDuplicatesOption) : @YES
+     };
+ 
++    // An installed copy of a macOS font can be the one of the two that is kept,
++    // so with installed fonts left out both are asked for.
++    const bool macos_fonts_only = browser::MasterSeedRequested();
+     base::apple::ScopedCFTypeRef<CTFontCollectionRef> collection(
+         CTFontCollectionCreateFromAvailableFonts(
+-            base::apple::NSToCFPtrCast(options)));
++            macos_fonts_only ? nullptr : base::apple::NSToCFPtrCast(options)));
+ 
+     base::apple::ScopedCFTypeRef<CFArrayRef> font_descs(
+         CTFontCollectionCreateMatchingFontDescriptors(collection.get()));
+@@ -92,6 +97,9 @@ blink::FontEnumerationTable FontEnumerationDataSourceMac::GetFonts(
+     for (CFIndex i = 0; i < CFArrayGetCount(font_descs.get()); ++i) {
+       CTFontDescriptorRef fd = base::apple::CFCast<CTFontDescriptorRef>(
+           CFArrayGetValueAtIndex(font_descs.get(), i));
++      if (macos_fonts_only && !gfx::ComesWithMacOS(fd)) {
++        continue;
++      }
+       if (!IsValidFontMac(fd)) {
+         // Skip invalid fonts.
+         continue;
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+index bfeaad7..650fe4b 100644
+--- a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+@@ -42,6 +42,7 @@
+ #include "base/location.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/timer/elapsed_timer.h"
++#include "components/browser/switch_resolver.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/font_family_names.h"
+ #include "third_party/blink/renderer/platform/fonts/font_description.h"
+@@ -58,6 +59,7 @@
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+ #include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
+ #include "third_party/blink/renderer/platform/wtf/wtf.h"
++#include "ui/gfx/mac/installed_fonts.h"
+ 
+ using base::apple::CFToNSOwnershipCast;
+ using base::apple::CFToNSPtrCast;
+@@ -69,6 +71,13 @@ namespace blink {
+ namespace {
+ 
+ const float kCTNormalWeightValue = 0.0;
++
++// The fonts installed on this Mac would tie its profiles together, so under a
++// fingerprint seed a page gets those that came with macOS.
++bool HiddenFromPages(CTFontRef font) {
++  return browser::MasterSeedRequested() && !gfx::ComesWithMacOS(font);
++}
++
+ CTFontSymbolicTraits TraitsMask = kCTFontTraitItalic | kCTFontTraitBold |
+                                   kCTFontTraitCondensed | kCTFontTraitExpanded;
+ 
+@@ -213,6 +222,9 @@ ScopedCFTypeRef<CTFontRef> GetSubstituteFont(CTFontRef ct_font,
+           CTFontCreateForString(mono_emoji_font.get(), string.get(), range));
+     }
+   }
++  if (substitute_font && HiddenFromPages(substitute_font.get())) {
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
+   return substitute_font;
+ }
+ 
+@@ -281,7 +293,7 @@ const FontPlatformData* GetAlternateFontPlatformData(
+         CreateCopyWithTraitsAndWeightFromFont(substitute_font.get(), traits,
+                                               weight, size);
+ 
+-    if (best_variation) {
++    if (best_variation && !HiddenFromPages(best_variation.get())) {
+       CTFontSymbolicTraits best_variation_font_traits =
+           CTFontGetSymbolicTraits(best_variation.get());
+       float best_variation_font_weight =
+@@ -472,6 +484,13 @@ const FontPlatformData* FontCache::CreateFontPlatformData(
+         creation_params.Family(), font_description.Weight(),
+         font_description.Style(), font_description.Stretch(), size);
+   }
++  if (matched_font && HiddenFromPages(matched_font.get())) {
++    matched_font = MatchMacOSFontInstead(
++        matched_font.get(),
++        alternate_name == AlternateFontName::kLocalUniqueFace,
++        font_description.Weight(), font_description.Style(),
++        font_description.Stretch(), size);
++  }
+   if (!matched_font)
+     return nullptr;
+ 
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
+index b04eeb5..e14a352 100644
+--- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
++++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.h
+@@ -54,6 +54,18 @@ base::apple::ScopedCFTypeRef<CTFontRef> MatchUniqueFont(
+     const AtomicString& unique_font_name,
+     float size);
+ 
++// For a match that did not come with macOS: the font macOS itself has in its
++// place, or null. With `same_face` that is the face of the same PostScript
++// name, else the best match among the family's faces that came with macOS.
++PLATFORM_EXPORT
++base::apple::ScopedCFTypeRef<CTFontRef> MatchMacOSFontInstead(
++    CTFontRef installed_font,
++    bool same_face,
++    FontSelectionValue desired_weight,
++    FontSelectionValue desired_slant,
++    FontSelectionValue desired_width,
++    float size);
++
+ PLATFORM_EXPORT
+ base::apple::ScopedCFTypeRef<CTFontRef> MatchSystemUIFont(
+     FontSelectionValue desired_weight,
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+index 21aa500..18b0f10 100644
+--- a/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_matcher_mac.mm
+@@ -48,6 +48,7 @@
+ #include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
+ #import "third_party/blink/renderer/platform/wtf/text/atomic_string_hash.h"
+ #import "third_party/blink/renderer/platform/wtf/text/string_impl.h"
++#include "ui/gfx/mac/installed_fonts.h"
+ 
+ using base::apple::CFCast;
+ using base::apple::CFToNSOwnershipCast;
+@@ -92,7 +93,8 @@ ScopedCFTypeRef<CTFontRef> BestStyleMatchForFamily(
+     CFStringRef family_name,
+     CTFontSymbolicTraits desired_traits,
+     int desired_weight,
+-    float size);
++    float size,
++    bool macos_fonts_only = false);
+ 
+ BOOL AcceptableChoice(NSFontTraitMask desired_traits,
+                       NSFontTraitMask candidate_traits) {
+@@ -449,7 +451,8 @@ ScopedCFTypeRef<CTFontRef> BestStyleMatchForFamily(
+     CFStringRef family_name,
+     CTFontSymbolicTraits desired_traits,
+     int desired_weight,
+-    float size) {
++    float size,
++    bool macos_fonts_only) {
+   // We need the order of the fonts in the family be same as in
+   // `availableMembersOfFontFamily` so that the matching results are the same.
+   // That's why we don't pass kCTFontCollectionRemoveDuplicatesOption, it might
+@@ -476,7 +479,7 @@ ScopedCFTypeRef<CTFontRef> BestStyleMatchForFamily(
+   for (CFIndex i = 0; i < CFArrayGetCount(fonts_in_family.get()); ++i) {
+     CTFontDescriptorRef descriptor = CFCast<CTFontDescriptorRef>(
+         CFArrayGetValueAtIndex(fonts_in_family.get(), i));
+-    if (!descriptor) {
++    if (!descriptor || (macos_fonts_only && !gfx::ComesWithMacOS(descriptor))) {
+       continue;
+     }
+ 
+@@ -583,6 +586,49 @@ ScopedCFTypeRef<CTFontRef> MatchUniqueFont(const AtomicString& unique_font_name,
+   return matched_font;
+ }
+ 
++ScopedCFTypeRef<CTFontRef> MatchMacOSFontInstead(
++    CTFontRef installed_font,
++    bool same_face,
++    FontSelectionValue desired_weight,
++    FontSelectionValue desired_slant,
++    FontSelectionValue desired_width,
++    float size) {
++  ScopedCFTypeRef<CFStringRef> family_name(
++      CTFontCopyFamilyName(installed_font));
++  if (!family_name) {
++    return ScopedCFTypeRef<CTFontRef>(nullptr);
++  }
++  if (!same_face) {
++    return BestStyleMatchForFamily(
++        family_name.get(),
++        ComputeDesiredTraits(desired_weight, desired_slant, desired_width),
++        desired_weight, size, /*macos_fonts_only=*/true);
++  }
++
++  ScopedCFTypeRef<CFStringRef> face_name(
++      CTFontCopyPostScriptName(installed_font));
++  ScopedCFTypeRef<CTFontCollectionRef> all_fonts(
++      CTFontCollectionCreateFromAvailableFonts(nullptr));
++  ScopedCFTypeRef<CFArrayRef> family(
++      CTFontCollectionCreateMatchingFontDescriptorsForFamily(
++          all_fonts.get(), family_name.get(), nullptr));
++  for (CFIndex i = 0; face_name && family && i < CFArrayGetCount(family.get());
++       ++i) {
++    CTFontDescriptorRef descriptor =
++        CFCast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(family.get(), i));
++    if (!descriptor || !gfx::ComesWithMacOS(descriptor)) {
++      continue;
++    }
++    ScopedCFTypeRef<CFTypeRef> name(
++        CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute));
++    if (name && CFEqual(name.get(), face_name.get())) {
++      return ScopedCFTypeRef<CTFontRef>(
++          CTFontCreateWithFontDescriptor(descriptor, size, nullptr));
++    }
++  }
++  return ScopedCFTypeRef<CTFontRef>(nullptr);
++}
++
+ void ClampVariationValuesToFontAcceptableRange(
+     ScopedCFTypeRef<CTFontRef> ct_font,
+     FontSelectionValue& weight,
+diff --git a/ui/gfx/BUILD.gn b/ui/gfx/BUILD.gn
+index 29b0dfa..cb1ef01 100644
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -272,6 +272,8 @@ component("gfx") {
+       "image/image_util_mac.mm",
+       "mac/coordinate_conversion.h",
+       "mac/coordinate_conversion.mm",
++      "mac/installed_fonts.h",
++      "mac/installed_fonts.mm",
+       "mac/menu_text_elider_mac.h",
+       "mac/menu_text_elider_mac.mm",
+       "mac/nswindow_frame_controls.h",
+diff --git a/ui/gfx/mac/installed_fonts.h b/ui/gfx/mac/installed_fonts.h
+new file mode 100644
+index 0000000..a2ec15f
+--- /dev/null
++++ b/ui/gfx/mac/installed_fonts.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The browser Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_GFX_MAC_INSTALLED_FONTS_H_
++#define UI_GFX_MAC_INSTALLED_FONTS_H_
++
++#include <CoreText/CoreText.h>
++
++#include "base/component_export.h"
++
++namespace gfx {
++
++// False for a font whose file is outside macOS' own folders: one the user, an
++// app or an office suite installed. Every profile on a Mac shares those, so
++// under a fingerprint seed no page is shown them. A font without a file, such
++// as a web font, answers true.
++COMPONENT_EXPORT(GFX) bool ComesWithMacOS(CTFontRef font);
++COMPONENT_EXPORT(GFX) bool ComesWithMacOS(CTFontDescriptorRef descriptor);
++
++}  // namespace gfx
++
++#endif  // UI_GFX_MAC_INSTALLED_FONTS_H_
+diff --git a/ui/gfx/mac/installed_fonts.mm b/ui/gfx/mac/installed_fonts.mm
+new file mode 100644
+index 0000000..83a0de2
+--- /dev/null
++++ b/ui/gfx/mac/installed_fonts.mm
+@@ -0,0 +1,52 @@
++// Copyright 2026 The browser Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/gfx/mac/installed_fonts.h"
++
++#include <string>
++#include <string_view>
++
++#include "base/apple/foundation_util.h"
++#include "base/apple/scoped_cftyperef.h"
++#include "base/strings/sys_string_conversions.h"
++
++namespace gfx {
++
++namespace {
++
++bool IsMacOSFile(base::apple::ScopedCFTypeRef<CFTypeRef> attribute) {
++  CFURLRef url = base::apple::CFCast<CFURLRef>(attribute.get());
++  if (!url) {
++    return true;
++  }
++  base::apple::ScopedCFTypeRef<CFStringRef> cf_path(
++      CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle));
++  if (!cf_path) {
++    return true;
++  }
++  const std::string path = base::SysCFStringRefToUTF8(cf_path.get());
++  const std::string_view view = path;
++  // The user's files also have a name below /System.
++  if (view.starts_with("/System/Volumes/Data/")) {
++    return false;
++  }
++  return view.starts_with("/System/") || view.starts_with("/Library/Apple/") ||
++         view.starts_with("/private/preboot/") ||
++         // macOS puts this one here itself.
++         view == "/Library/Fonts/Arial Unicode.ttf";
++}
++
++}  // namespace
++
++bool ComesWithMacOS(CTFontRef font) {
++  return IsMacOSFile(base::apple::ScopedCFTypeRef<CFTypeRef>(
++      CTFontCopyAttribute(font, kCTFontURLAttribute)));
++}
++
++bool ComesWithMacOS(CTFontDescriptorRef descriptor) {
++  return IsMacOSFile(base::apple::ScopedCFTypeRef<CFTypeRef>(
++      CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute)));
++}
++
++}  // namespace gfx
